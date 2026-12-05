@@ -1,0 +1,96 @@
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 2e4fe55..08c9f5d 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
++import os
+ from abc import ABC, abstractmethod
+ from collections import defaultdict
+ from collections.abc import Sequence
+@@ -41,6 +42,10 @@ from vllm.v1.kv_cache_interface import (
+ from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+ from vllm.v1.request import Request
+ 
++# FN: keep each request's latest decode-crossed Mamba state under sparse
++# retention (align mode), so its next turn can resume after its own output.
++_FN_MAMBA_DECODE_CKPT = os.environ.get("VLLM_FN_MAMBA_DECODE_CKPT", "0") == "1"
++
+ if TYPE_CHECKING:
+     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
+ 
+@@ -1449,6 +1454,9 @@ class MambaManager(SingleTypeKVCacheManager):
+             # connector; a request that finishes first hands off this table
+             # source directly.
+             self._producer_partial_tail_reqs: dict[str, tuple[KVCacheBlock, int]] = {}
++            # FN: the latest decode-crossed boundary state each request keeps
++            # cached under sparse retention (block, its hash when cached).
++            self._fn_decode_ckpt: dict[str, tuple[KVCacheBlock, object]] = {}
+ 
+     @classmethod
+     def find_longest_cache_hit(
+@@ -1939,6 +1947,9 @@ class MambaManager(SingleTypeKVCacheManager):
+             self._num_retired_blocks.pop(request_id, None)
+             self._checkpoints.pop(request_id, None)
+             self._producer_partial_tail_reqs.pop(request_id, None)
++            # The last decode checkpoint stays cached (evictable) for the
++            # request's next turn; only the bookkeeping goes.
++            self._fn_decode_ckpt.pop(request_id, None)
+             # An offer is only guaranteed to hold committed bytes until the end
+             # of the pass that made it. This request's blocks are going back to
+             # the pool now, so drop its not-yet-offered hand-offs rather than
+@@ -1980,6 +1991,12 @@ class MambaManager(SingleTypeKVCacheManager):
+             )
+             if partial_hash is not None:
+                 self.cached_blocks_this_step.add(partial_hash)
++            if (
++                _FN_MAMBA_DECODE_CKPT
++                and retention_interval is not None
++                and num_cached_blocks_after > num_cached_blocks_before
++            ):
++                self._fn_cache_latest_decode_boundary(request, num_cached_blocks_after)
+         if num_cached_blocks_after > num_cached_blocks_before:
+             blocks = self.req_to_blocks[request.request_id]
+             for idx in range(num_cached_blocks_before, num_cached_blocks_after):
+@@ -2005,6 +2022,39 @@ class MambaManager(SingleTypeKVCacheManager):
+                         )
+                     )
+ 
++    def _fn_cache_latest_decode_boundary(
++        self, request: Request, num_full_blocks: int
++    ) -> None:
++        """Sparse retention skips the states crossed while decoding, so a turn
++        cannot resume after its own output. Keep exactly one of them per
++        request: cache the newest decode-crossed boundary (slot ``idx`` holds
++        the state after ``(idx + 1) * block_size`` tokens, as dense retention
++        would) and un-cache this request's previous one. At most one extra
++        evictable checkpoint per request, so no checkpoint flood."""
++        idx = num_full_blocks - 1
++        if (idx + 1) * self.block_size <= request.num_prompt_tokens:
++            return  # prompt boundaries follow the retention policy
++        blocks = self.req_to_blocks[request.request_id]
++        blk = blocks[idx]
++        if blk.is_null:
++            return
++        if blk.block_hash is None:
++            self.block_pool.cache_full_blocks(
++                request=request,
++                blocks=blocks,
++                num_cached_blocks=idx,
++                num_full_blocks=idx + 1,
++                block_size=self.block_size,
++                kv_cache_group_id=self.kv_cache_group_id,
++            )
++        prev = self._fn_decode_ckpt.get(request.request_id)
++        if prev is not None and prev[0] is not blk:
++            # Only if it still carries the hash we gave it: a freed block may
++            # already belong to another request.
++            if prev[0].block_hash is not None and prev[0].block_hash == prev[1]:
++                self.block_pool._maybe_evict_cached_block(prev[0])
++        self._fn_decode_ckpt[request.request_id] = (blk, blk.block_hash)
++
+     def new_step_starts(self) -> None:
+         self.cached_blocks_this_step.clear()
+ 

@@ -1,0 +1,560 @@
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index 35cc8cc..336e7c3 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -374,6 +374,22 @@ class EngineCore:
+             kv_cache_config.hash_block_size = hash_block_size
+             kv_cache_config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+ 
++        if os.environ.get("FN_KV_GEOMETRY_OUT"):
++            try:
++                from vllm.v1.core.fn_kv_geometry import dump_kv_geometry
++
++                dump_kv_geometry(
++                    vllm_config,
++                    kv_cache_configs,
++                    scheduler_kv_cache_config,
++                    available_gpu_memory,
++                    scheduler_block_size,
++                    hash_block_size,
++                    cache_hit_alignment_tokens,
++                )
++            except Exception:  # diagnostics must never break serving
++                logger.exception("FN_KV_GEOMETRY_OUT: geometry export failed")
++
+         self.model_executor.initialize_from_config(kv_cache_configs)
+         if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+             self.model_executor.compile_or_warm_up_model()
+diff --git a/vllm/v1/core/fn_kv_geometry.py b/vllm/v1/core/fn_kv_geometry.py
+new file mode 100644
+index 0000000..acc86c4
+--- /dev/null
++++ b/vllm/v1/core/fn_kv_geometry.py
+@@ -0,0 +1,527 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Flash-Next: export the finalized KV cache geometry as JSON (diagnostic only).
++
++Off unless ``FN_KV_GEOMETRY_OUT=/abs/dir`` is set. ``EngineCore`` then calls
++``dump_kv_geometry`` right after the engine has finalized the per-worker
++``KVCacheConfig`` objects (``hash_block_size`` and ``cache_hit_alignment_tokens``
++resolved) and before the workers allocate anything.
++
++Read-only: no config, allocator or model object is mutated. Every field is read
++defensively (an unreadable field is recorded as null); a failure to build or write
++the record is logged and swallowed, so nothing here can raise into the engine.
++
++Files, per engine (= per data-parallel rank R), in ``$FN_KV_GEOMETRY_OUT``:
++  kv_geometry_dp<R>_pid<PID>.json    full record (schema ``fn_kv_geometry/1``)
++  kv_geometry_dp<R>.json             copy of the latest full record (stable name)
++  kv_geometry_dp<R>_worker<W>.json   only when worker configs differ (pipeline
++                                     stages): one file per distinct config,
++                                     W = first worker index with that config
++
++``FN_KV_GEOMETRY_LAYERS=1`` additionally lists every layer name per group.
++"""
++
++from __future__ import annotations
++
++import dataclasses
++import enum
++import hashlib
++import json
++import os
++import re
++import socket
++import time
++from collections import Counter
++from typing import Any
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++SCHEMA = "fn_kv_geometry/1"
++ENV_OUT = "FN_KV_GEOMETRY_OUT"
++ENV_LAYERS = "FN_KV_GEOMETRY_LAYERS"
++
++_TOKEN_SCALED_KINDS = ("full_attention", "mla_attention", "sink_full_attention")
++_ENV_PREFIXES = (
++    "VLLM_", "FN_", "NCCL_", "CUDA_", "PYTORCH_", "TORCH_", "TRITON_",
++    "FLASHINFER_", "OMP_",
++)
++_ENV_DENY = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL", re.IGNORECASE)
++
++
++def _cdiv(a: int, b: int) -> int:
++    return -(-a // b)
++
++
++def _jsonable(value: Any, depth: int = 0) -> Any:
++    if isinstance(value, enum.Enum):
++        return value.name  # KVQuantMode, MambaAttentionBackendEnum, KVCacheGroupRole
++    if value is None or isinstance(value, (bool, int, float, str)):
++        if isinstance(value, float) and value != value:
++            return None
++        return value
++    if depth > 4:
++        return repr(value)[:80]
++    if isinstance(value, (list, tuple, set, frozenset)):
++        return [_jsonable(v, depth + 1) for v in list(value)[:64]]
++    if isinstance(value, dict):
++        return {str(k): _jsonable(v, depth + 1) for k, v in list(value.items())[:64]}
++    return str(value)[:80]  # torch.dtype -> "torch.float8_e4m3fn", Fraction -> "1/4"
++
++
++def _mro_names(obj: Any) -> list[str]:
++    return [c.__name__ for c in type(obj).__mro__]
++
++
++def spec_kind(spec: Any) -> str:
++    names = _mro_names(spec)
++    for needle, kind in (
++        ("CircularBufferSpec", "circular_buffer"),
++        ("MambaSpec", "mamba"),
++        ("SlidingWindowMLASpec", "sliding_window_mla"),
++        ("SlidingWindowSpec", "sliding_window"),
++        ("ChunkedLocalAttentionSpec", "chunked_local_attention"),
++        ("SinkFullAttentionSpec", "sink_full_attention"),
++        ("MLAAttentionSpec", "mla_attention"),
++        ("FullAttentionSpec", "full_attention"),
++        ("EncoderOnlyAttentionSpec", "encoder_only_attention"),
++        ("CrossAttentionSpec", "cross_attention"),
++        ("HiSparseHotSpec", "hisparse_hot"),
++        ("HiSparseResidentSpec", "hisparse_resident"),
++    ):
++        if needle in names:
++            return kind
++    return "unknown"
++
++
++def _layer_specs(group: Any) -> dict[str, Any]:
++    """layer name -> per-layer spec (UniformTypeKVCacheSpecs holds one per layer)."""
++    spec = group.kv_cache_spec
++    per_layer = getattr(spec, "kv_cache_specs", None)
++    if isinstance(per_layer, dict):
++        return {n: per_layer[n] for n in group.layer_names if n in per_layer}
++    return {n: spec for n in group.layer_names}
++
++
++def _spec_members(group: Any) -> list[Any]:
++    """Specs describing the group's layers; for a pipeline stage that owns no layer of the group,
++    vLLM keeps the global spec, so the group still has a kind (and still costs blocks)."""
++    per_layer = getattr(group.kv_cache_spec, "kv_cache_specs", None)
++    if isinstance(per_layer, dict):
++        return list(per_layer.values())
++    return [group.kv_cache_spec]
++
++
++def describe_spec(spec: Any) -> dict[str, Any]:
++    """Scalar dataclass fields plus the page-size properties of one layer spec."""
++    out: dict[str, Any] = {"spec_class": type(spec).__name__}
++    if dataclasses.is_dataclass(spec):
++        for f in dataclasses.fields(spec):
++            if f.name == "kv_cache_specs":
++                continue
++            try:
++                out[f.name] = _jsonable(getattr(spec, f.name))
++            except Exception as e:  # noqa: BLE001
++                out[f.name] = f"<error {e!r}>"[:80]
++    for prop in ("page_size_bytes", "real_page_size_bytes", "unpadded_page_size_bytes"):
++        try:
++            out[prop] = int(getattr(spec, prop))
++        except Exception:  # noqa: BLE001
++            pass
++    try:
++        out["prefix_cacheable"] = bool(spec.prefix_cacheable)
++    except Exception:  # noqa: BLE001
++        pass
++    return out
++
++
++def _group_kind(layer_kinds: Counter) -> str:
++    kinds = set(layer_kinds)
++    if len(kinds) == 1:
++        return next(iter(kinds))
++    if kinds and kinds <= set(_TOKEN_SCALED_KINDS):
++        return "full_attention"
++    return "mixed" if kinds else "empty"
++
++
++def _max_blocks(vllm_config: Any, group: Any) -> int | None:
++    """Blocks one max_model_len request holds in this group: the same formula as
++    kv_cache_utils._max_memory_usage_bytes_from_groups / get_max_concurrency_for_kv_cache_config.
++    A pipeline stage with no layer in a group still counts it (its spec keeps the global layers)."""
++    spec = group.kv_cache_spec
++    try:
++        if hasattr(spec, "max_memory_usage_pages"):  # UniformTypeKVCacheSpecs
++            return int(spec.max_memory_usage_pages(vllm_config))
++        return _cdiv(int(spec.max_memory_usage_bytes(vllm_config)), int(spec.page_size_bytes))
++    except Exception:  # noqa: BLE001
++        return None
++
++
++def _group_bytes_per_block(group: Any, layout: Any, kv_utils: Any) -> int | None:
++    if not group.layer_names:
++        return 0
++    if kv_utils is not None and layout is not None:
++        try:
++            return int(kv_utils._get_kv_cache_bytes_per_block([group], layout))
++        except Exception:  # noqa: BLE001
++            pass
++    try:
++        return int(sum(s.page_size_bytes for s in _layer_specs(group).values()))
++    except Exception:  # noqa: BLE001
++        return None
++
++
++def group_record(
++    vllm_config: Any,
++    index: int,
++    group: Any,
++    layout: Any = None,
++    kv_utils: Any = None,
++    list_layers: bool = False,
++) -> dict[str, Any]:
++    layers = _layer_specs(group)
++    names = list(group.layer_names)
++    members = list(layers.values()) or _spec_members(group)
++    kinds = Counter(spec_kind(s) for s in members)
++    by_class: dict[tuple[str, int, int], list[Any]] = {}
++    for s in members:
++        key = (type(s).__name__, int(getattr(s, "page_size_bytes", 0)), int(s.block_size))
++        by_class.setdefault(key, []).append(s)
++    layer_specs = []
++    for (cls, page, bsz), same in by_class.items():
++        d = describe_spec(same[0])
++        d["count"] = len(same) if names else 0
++        d["page_size_bytes"] = page
++        d["block_size"] = bsz
++        d["kind"] = spec_kind(same[0])
++        layer_specs.append(d)
++    group_spec = group.kv_cache_spec
++    rec: dict[str, Any] = {
++        "index": index,
++        "kind": _group_kind(kinds),
++        "layer_kinds": dict(kinds),
++        "spec_class": type(group_spec).__name__,
++        "block_size": int(group_spec.block_size),
++        "page_size_bytes": _safe(lambda: int(group_spec.page_size_bytes)),
++        "n_layers": len(names),
++        "first_layer": names[0] if names else None,
++        "last_layer": names[-1] if names else None,
++        "layers_sha1": hashlib.sha1("\n".join(names).encode()).hexdigest()[:12],
++        "bytes_per_block": _group_bytes_per_block(group, layout, kv_utils),
++        "layer_page_sizes": dict(Counter(int(s.page_size_bytes) for s in layers.values())),
++        "dtypes": sorted({str(getattr(s, "dtype", None)) for s in members if hasattr(s, "dtype")}
++                         | {str(d) for s in members for d in (getattr(s, "dtypes", ()) or ())}),
++        "blocks_at_max_model_len": _max_blocks(vllm_config, group),
++        "prefix_cacheable": _safe(lambda: bool(group_spec.prefix_cacheable)),
++        "is_eagle_group": bool(getattr(group, "is_eagle_group", False)),
++        "host_resident": bool(getattr(group, "host_resident", False)),
++        "enable_kv_transfer": bool(getattr(group, "enable_kv_transfer", True)),
++        "role": _jsonable(getattr(group, "role", None)),
++        "layer_specs": layer_specs,
++    }
++    if list_layers:
++        rec["layer_names"] = names
++    return rec
++
++
++def _safe(fn: Any) -> Any:
++    try:
++        return fn()
++    except Exception:  # noqa: BLE001
++        return None
++
++
++def tensor_record(t: Any) -> dict[str, Any]:
++    layers = list(t.layers)
++    return {
++        "size": int(t.size),
++        "n_layers": len(layers),
++        "first_layer": layers[0] if layers else None,
++        "last_layer": layers[-1] if layers else None,
++        "layer_stride": int(t.layer_stride),
++        "block_stride": int(t.block_stride),
++        "offset": int(t.offset),
++        "host_resident": bool(getattr(t, "host_resident", False)),
++    }
++
++
++def worker_record(
++    vllm_config: Any,
++    cfg: Any,
++    available_memory: int | None,
++    layout: Any,
++    kv_utils: Any,
++    list_layers: bool,
++) -> dict[str, Any]:
++    groups = list(cfg.kv_cache_groups)
++    recs = [
++        group_record(vllm_config, i, g, layout, kv_utils, list_layers)
++        for i, g in enumerate(groups)
++    ]
++    dev = [r for r in recs if not r["host_resident"]]
++    pool_bpb = None
++    if kv_utils is not None and groups:
++        pool_bpb = _safe(lambda: int(kv_utils._pool_bytes_per_block(vllm_config, groups)))
++    if pool_bpb is None:
++        pool_bpb = max([r["bytes_per_block"] or 0 for r in dev], default=0)
++    tensors = [tensor_record(t) for t in cfg.kv_cache_tensors]
++    bpmr = sum(r["blocks_at_max_model_len"] or 0 for r in dev)
++    out: dict[str, Any] = {
++        "num_blocks": int(cfg.num_blocks),
++        "bytes_per_block": int(pool_bpb),
++        "pool_bytes": int(pool_bpb) * int(cfg.num_blocks),
++        "available_memory_bytes": None if available_memory is None else int(available_memory),
++        "blocks_from_available_memory": (
++            int(available_memory) // int(pool_bpb) if available_memory and pool_bpb else None
++        ),
++        "blocks_per_max_request": bpmr,
++        "n_groups": len(recs),
++        "groups": recs,
++        "kv_cache_tensors": tensors,
++        "kv_cache_tensor_sizes": sorted({t["size"] for t in tensors}),
++        "kv_tp_replicas": getattr(cfg, "kv_tp_replicas", None),
++        "kv_cache_layout": getattr(cfg, "kv_cache_layout", None),
++        "hash_block_size": getattr(cfg, "hash_block_size", None),
++        "cache_hit_alignment_tokens": getattr(cfg, "cache_hit_alignment_tokens", None),
++        "hisparse_host_num_blocks": getattr(cfg, "hisparse_host_num_blocks", None),
++        "prefix_cache_retention_interval": getattr(cfg, "prefix_cache_retention_interval", None),
++    }
++    if kv_utils is not None:
++        out["max_concurrency_vllm"] = _safe(
++            lambda: float(kv_utils.get_max_concurrency_for_kv_cache_config(vllm_config, cfg))
++        )
++    return out
++
++
++def _signature(cfg: Any) -> tuple:
++    return (
++        int(cfg.num_blocks),
++        tuple(tuple(g.layer_names) for g in cfg.kv_cache_groups),
++        tuple(
++            (int(t.size), tuple(t.layers), int(t.layer_stride), int(t.block_stride), int(t.offset))
++            for t in cfg.kv_cache_tensors
++        ),
++    )
++
++
++def _env_snapshot() -> dict[str, str]:
++    return {
++        k: v
++        for k, v in sorted(os.environ.items())
++        if k.startswith(_ENV_PREFIXES) and not _ENV_DENY.search(k)
++    }
++
++
++def build_record(
++    vllm_config: Any,
++    kv_cache_configs: list[Any],
++    scheduler_kv_cache_config: Any,
++    available_memory: list[int] | None,
++    scheduler_block_size: int,
++    hash_block_size: int,
++    cache_hit_alignment_tokens: int,
++    kv_utils: Any = None,
++) -> dict[str, Any]:
++    cc = vllm_config.cache_config
++    pc = vllm_config.parallel_config
++    sc = vllm_config.scheduler_config
++    mc = vllm_config.model_config
++    spec_cfg = getattr(vllm_config, "speculative_config", None)
++    list_layers = os.environ.get(ENV_LAYERS, "0").strip().lower() in ("1", "true", "yes")
++    layout = None
++    if kv_utils is not None:
++        layout = _safe(lambda: cc.get_resolved_kv_cache_layout())
++    avail = list(available_memory) if available_memory is not None else []
++    tp = int(getattr(pc, "tensor_parallel_size", 1))
++    pp = int(getattr(pc, "pipeline_parallel_size", 1))
++    pcp = int(getattr(pc, "prefill_context_parallel_size", 1))
++
++    distinct: list[dict[str, Any]] = []
++    seen: dict[tuple, int] = {}
++    for i, cfg in enumerate(kv_cache_configs):
++        sig = _signature(cfg)
++        if sig in seen:
++            w = distinct[seen[sig]]
++            w["worker_indices"].append(i)
++            if i < len(avail):
++                w["available_memory_bytes_per_worker"].append(int(avail[i]))
++            continue
++        w = worker_record(
++            vllm_config, cfg, avail[i] if i < len(avail) else None, layout, kv_utils, list_layers
++        )
++        w["worker_indices"] = [i]
++        w["available_memory_bytes_per_worker"] = [int(avail[i])] if i < len(avail) else []
++        seen[sig] = len(distinct)
++        distinct.append(w)
++    for w in distinct:
++        first = w["worker_indices"][0]
++        w["pp_rank_derived"] = first // max(1, tp * pcp)
++        w["tp_rank_derived"] = first % max(1, tp)
++
++    binding = max(distinct, key=lambda w: w["bytes_per_block"]) if distinct else {}
++    spec_method = _safe(lambda: spec_cfg.method) if spec_cfg is not None else None
++    record: dict[str, Any] = {
++        "schema": SCHEMA,
++        "written_at": time.time(),
++        "host": socket.gethostname(),
++        "pid": os.getpid(),
++        "vllm_version": _safe(lambda: __import__("vllm.version", fromlist=["x"]).__version__),
++        "parallel": {
++            "tp": tp,
++            "pp": pp,
++            "pcp": pcp,
++            "dcp": int(getattr(pc, "decode_context_parallel_size", 1)),
++            "dp": int(getattr(pc, "data_parallel_size", 1)),
++            "dp_rank": int(getattr(pc, "data_parallel_index", getattr(pc, "data_parallel_rank", 0))),
++            "ep": bool(getattr(pc, "enable_expert_parallel", False)),
++            "world_size": int(getattr(pc, "world_size", tp * pp * pcp)),
++            "n_workers": len(kv_cache_configs),
++        },
++        "model": {
++            "max_model_len": int(mc.max_model_len),
++            "original_max_model_len": _jsonable(getattr(mc, "original_max_model_len", None)),
++            "architectures": _jsonable(_safe(lambda: list(mc.architectures))),
++            "dtype": _jsonable(getattr(mc, "dtype", None)),
++        },
++        "cache": {
++            "kv_cache_dtype": _jsonable(getattr(cc, "cache_dtype", None)),
++            "block_size": _jsonable(getattr(cc, "block_size", None)),
++            "enable_prefix_caching": bool(getattr(cc, "enable_prefix_caching", False)),
++            "prefix_caching_hash_algo": _jsonable(getattr(cc, "prefix_caching_hash_algo", None)),
++            "prefix_match_unit": _jsonable(getattr(cc, "prefix_match_unit", None)),
++            "mamba_cache_mode": _jsonable(getattr(cc, "mamba_cache_mode", None)),
++            "mamba_block_size": _jsonable(getattr(cc, "mamba_block_size", None)),
++            "mamba_page_size_padded": _jsonable(getattr(cc, "mamba_page_size_padded", None)),
++            "mamba_cache_dtype": _jsonable(getattr(cc, "mamba_cache_dtype", None)),
++            "mamba_ssm_cache_dtype": _jsonable(getattr(cc, "mamba_ssm_cache_dtype", None)),
++            "enable_mamba_shared_prefix_checkpoint": _jsonable(
++                getattr(cc, "enable_mamba_shared_prefix_checkpoint", None)
++            ),
++            "gpu_memory_utilization": _jsonable(getattr(cc, "gpu_memory_utilization", None)),
++            "kv_cache_memory_bytes": _jsonable(getattr(cc, "kv_cache_memory_bytes", None)),
++            "num_gpu_blocks_override": _jsonable(getattr(cc, "num_gpu_blocks_override", None)),
++            "kv_cache_layout": _jsonable(getattr(cc, "kv_cache_layout", None)),
++            "effective_attention_block_size": _jsonable(
++                getattr(cc, "effective_attention_block_size", None)
++            ),
++        },
++        "scheduler": {
++            "max_num_seqs": _jsonable(getattr(sc, "max_num_seqs", None)),
++            "max_num_batched_tokens": _jsonable(getattr(sc, "max_num_batched_tokens", None)),
++            "enable_chunked_prefill": _jsonable(getattr(sc, "enable_chunked_prefill", None)),
++            "async_scheduling": _jsonable(getattr(sc, "async_scheduling", None)),
++            "disable_hybrid_kv_cache_manager": _jsonable(
++                getattr(sc, "disable_hybrid_kv_cache_manager", None)
++            ),
++            "watermark": _jsonable(getattr(sc, "watermark", None)),
++            "max_in_flight_tokens": _safe(lambda: int(vllm_config.max_in_flight_tokens)),
++            "max_concurrent_batches": _safe(lambda: int(vllm_config.max_concurrent_batches)),
++        },
++        "spec_decode": {
++            "method": _jsonable(spec_method),
++            "num_speculative_tokens": _safe(lambda: int(vllm_config.num_speculative_tokens)) or 0,
++            "num_lookahead_tokens": _safe(lambda: int(vllm_config.num_lookahead_tokens)),
++            "num_prefill_lookahead_tokens": _safe(
++                lambda: int(vllm_config.num_prefill_lookahead_tokens)
++            ),
++        },
++        "kv": {
++            "num_blocks": int(scheduler_kv_cache_config.num_blocks),
++            "usable_blocks": int(scheduler_kv_cache_config.num_blocks) - 1,
++            "bytes_per_block": binding.get("bytes_per_block"),
++            "pool_bytes": binding.get("pool_bytes"),
++            "blocks_per_max_request": binding.get("blocks_per_max_request"),
++            "hash_block_size": int(hash_block_size),
++            "scheduler_block_size": int(scheduler_block_size),
++            "cache_hit_alignment_tokens": int(cache_hit_alignment_tokens),
++            "kv_cache_size_tokens": _jsonable(getattr(cc, "kv_cache_size_tokens", None)),
++            "max_concurrency": _jsonable(getattr(cc, "kv_cache_max_concurrency", None)),
++            "available_memory_bytes_per_worker": [int(a) for a in avail],
++            "available_memory_bytes_min": min(avail) if avail else None,
++            "n_distinct_worker_configs": len(distinct),
++            "num_blocks_equal_across_workers": len({w["num_blocks"] for w in distinct}) <= 1,
++            "kv_cache_layout": getattr(scheduler_kv_cache_config, "kv_cache_layout", None),
++            "kv_tp_replicas": getattr(scheduler_kv_cache_config, "kv_tp_replicas", None),
++            "n_groups": len(scheduler_kv_cache_config.kv_cache_groups),
++            "group_block_sizes": [
++                int(g.kv_cache_spec.block_size) for g in scheduler_kv_cache_config.kv_cache_groups
++            ],
++        },
++        "workers": distinct,
++        "env": _env_snapshot(),
++    }
++    return record
++
++
++def _write_json(path: str, obj: Any) -> None:
++    tmp = f"{path}.tmp{os.getpid()}"
++    with open(tmp, "w") as f:
++        json.dump(obj, f, indent=1, default=str)
++    os.replace(tmp, path)
++
++
++def write_record(record: dict[str, Any], out_dir: str) -> list[str]:
++    os.makedirs(out_dir, exist_ok=True)
++    dp = record["parallel"]["dp_rank"]
++    paths = []
++    main = os.path.join(out_dir, f"kv_geometry_dp{dp}_pid{record['pid']}.json")
++    _write_json(main, record)
++    paths.append(main)
++    alias = os.path.join(out_dir, f"kv_geometry_dp{dp}.json")
++    _write_json(alias, record)
++    paths.append(alias)
++    if len(record["workers"]) > 1:
++        for w in record["workers"]:
++            one = dict(record)
++            one["workers"] = [w]
++            p = os.path.join(out_dir, f"kv_geometry_dp{dp}_worker{w['worker_indices'][0]}.json")
++            _write_json(p, one)
++            paths.append(p)
++    return paths
++
++
++def dump_kv_geometry(
++    vllm_config: Any,
++    kv_cache_configs: list[Any],
++    scheduler_kv_cache_config: Any,
++    available_memory: list[int] | None,
++    scheduler_block_size: int,
++    hash_block_size: int,
++    cache_hit_alignment_tokens: int,
++) -> list[str] | None:
++    out_dir = os.environ.get(ENV_OUT, "").strip()
++    if not out_dir:
++        return None
++    try:
++        try:
++            from vllm.v1.core import kv_cache_utils as kv_utils
++        except Exception:  # noqa: BLE001
++            kv_utils = None
++        record = build_record(
++            vllm_config,
++            kv_cache_configs,
++            scheduler_kv_cache_config,
++            available_memory,
++            scheduler_block_size,
++            hash_block_size,
++            cache_hit_alignment_tokens,
++            kv_utils,
++        )
++        paths = write_record(record, out_dir)
++        kv = record["kv"]
++        logger.info(
++            "%s: wrote %s (num_blocks=%s, bytes_per_block=%s, groups=%s, workers=%s, "
++            "distinct worker configs=%s)",
++            ENV_OUT,
++            paths[0],
++            kv["num_blocks"],
++            kv["bytes_per_block"],
++            kv["n_groups"],
++            record["parallel"]["n_workers"],
++            kv["n_distinct_worker_configs"],
++        )
++        return paths
++    except Exception:  # noqa: BLE001
++        logger.exception("%s: geometry export failed (ignored)", ENV_OUT)
++        return None

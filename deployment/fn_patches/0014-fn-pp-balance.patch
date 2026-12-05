@@ -1,0 +1,57 @@
+--- a/vllm/v1/core/sched/scheduler.py	2026-10-29 01:52:26
++++ b/vllm/v1/core/sched/scheduler.py	2026-10-29 01:52:26
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
++import os
+ import time
+ from collections import defaultdict, deque
+ from collections.abc import Iterable
+@@ -655,6 +656,22 @@
+                 long_prefill_token_threshold, input_budget // num_eligible_reqs
+             )
+ 
++        # fn K5 (patch 0014, VLLM_FN_PP_BALANCE=1): balance pipeline decode microbatches. With V2+PP+async each
++        # decoding request runs every pp_size steps and stays in the step class it started in, so the classes drift
++        # apart (20 requests ran as 12 + 8 in G1; stage 0 then idles ~6 ms per cycle). Cap decodes per step at
++        # ceil(decoding / pp_size); a request over the cap waits one more step and joins the other class. Waiting
++        # is safe: the worker applies each step's sampled tokens pp_size steps later whether or not it runs.
++        fn_dec_cap = None
++        fn_dec_n = 0
++        if (
++            os.environ.get("VLLM_FN_PP_BALANCE", "0") == "1"
++            and self.use_pp
++            and getattr(self, "use_v2_model_runner", False)
++            and getattr(self, "decode_stagger", 1) > 1
++        ):
++            n_dec = sum(1 for r in self.running if not r.is_prefill_chunk)
++            fn_dec_cap = -(-n_dec // self.decode_stagger)
++
+         # First, schedule the RUNNING requests.
+         req_index = 0
+         while req_index < len(self.running) and token_budget > 0:
+@@ -684,6 +701,14 @@
+                 req_index += 1
+                 continue
+ 
++            if (
++                fn_dec_cap is not None
++                and not request.is_prefill_chunk
++                and fn_dec_n >= fn_dec_cap
++            ):
++                req_index += 1
++                continue
++
+             if defer_prefills and request.is_prefill_chunk:
+                 # DP prefill balancing: defer this in-progress prefill chunk to a
+                 # cadence-aligned step; decodes still run to fill this step.
+@@ -851,6 +876,8 @@
+             # Schedule the request.
+             scheduled_running_reqs.append(request)
+             prefill_scheduled |= request.is_prefill_chunk
++            if not request.is_prefill_chunk:
++                fn_dec_n += 1
+             request_id = request.request_id
+             req_to_new_blocks[request_id] = new_blocks
+             num_scheduled_tokens[request_id] = num_new_tokens

@@ -1,0 +1,71 @@
+diff -ruN a/vllm/v1/core/fn_blocklog.py b/vllm/v1/core/fn_blocklog.py
+--- a/vllm/v1/core/fn_blocklog.py	1970-01-01 05:30:00
++++ b/vllm/v1/core/fn_blocklog.py	2026-10-28 19:20:49
+@@ -0,0 +1,48 @@
++# SPDX-License-Identifier: Apache-2.0
++# fn: per-request, per-KV-group block log (opt-in with VLLM_FN_BLOCKLOG=<path>; inert otherwise).  At most every
++# VLLM_FN_BLOCKLOG_S seconds (default 5) the scheduler appends one JSON line: time, pool usage, running/waiting counts,
++# distinct referenced blocks, and for each running request [id, computed tokens, total tokens, non-null blocks per KV group].
++# Read-only: it never changes scheduling.  Measures steady vs peak fixed (non-attention) blocks per request on the GPU run.
++import json
++import os
++import time
++
++_PATH = os.environ.get("VLLM_FN_BLOCKLOG")
++_EVERY = float(os.environ.get("VLLM_FN_BLOCKLOG_S", "5"))
++_state = {"last": 0.0, "fh": None, "err": 0, "head": False}
++
++
++def maybe_log(scheduler) -> None:
++    if not _PATH:
++        return
++    now = time.time()
++    if now - _state["last"] < _EVERY:
++        return
++    _state["last"] = now
++    try:
++        mgr = scheduler.kv_cache_manager
++        stms = mgr.coordinator.single_type_managers
++        if _state["fh"] is None:
++            _state["fh"] = open(_PATH, "a")
++        if not _state["head"]:
++            _state["head"] = True
++            _state["fh"].write(json.dumps({"groups": [type(m).__name__ for m in stms],
++                                           "block_sizes": [int(m.block_size) for m in stms],
++                                           "num_blocks": int(mgr.block_pool.num_gpu_blocks)}) + "\n")
++        ids, rows = set(), []
++        for r in scheduler.running:
++            per = []
++            for m in stms:
++                bl = [b.block_id for b in m.req_to_blocks.get(r.request_id, ()) if not b.is_null]
++                per.append(len(bl))
++                ids.update(bl)
++            rows.append([r.request_id, int(r.num_computed_tokens), int(r.num_tokens), per])
++        rec = {"t": round(now, 3), "usage": round(mgr.block_pool.get_usage(), 5), "running": len(scheduler.running),
++               "waiting": len(scheduler.waiting), "distinct": len(ids), "reqs": rows}
++        _state["fh"].write(json.dumps(rec) + "\n")
++        _state["fh"].flush()
++    except Exception as e:  # noqa: BLE001 - logging must never break scheduling
++        _state["err"] += 1
++        if _state["err"] <= 3 and _state["fh"] is not None:
++            _state["fh"].write(json.dumps({"t": round(now, 3), "error": repr(e)[:300]}) + "\n")
++            _state["fh"].flush()
+diff -ruN a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+--- a/vllm/v1/core/sched/scheduler.py	2026-10-28 19:20:35
++++ b/vllm/v1/core/sched/scheduler.py	2026-10-28 19:20:49
+@@ -38,6 +38,7 @@
+ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+ from vllm.v1.core.kv_cache_utils import KVCacheBlock
++from vllm.v1.core import fn_blocklog
+ from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+ from vllm.v1.core.sched.output import (
+     CachedRequestData,
+@@ -1553,6 +1554,7 @@
+ 
+         with record_function_or_nullcontext("schedule: update_after_schedule"):
+             self._update_after_schedule(scheduler_output)
++        fn_blocklog.maybe_log(self)
+         return scheduler_output
+ 
+     def _build_kv_connector_meta(

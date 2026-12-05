@@ -1,0 +1,204 @@
+diff -ruN a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
+--- a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py	2026-10-29 18:57:28
++++ b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py	2026-10-29 18:57:28
+@@ -128,7 +128,15 @@
+     elif input_dtype == torch.float8_e4m3fn:
+         gate_up_input, a_scales1 = marlin_quant_input(hidden_states, input_dtype)
+ 
+-    intermediate_cache1 = ops.moe_wna16_marlin_gemm(
++    from vllm.model_executor.layers.fused_moe import fn_w3moe
++
++    fn_w3 = fn_w3moe.lookup(w1)
++    if fn_w3 is not None:
++        # FN W3 MoE (patch 0016): gate/up from the W3 kernel; SiLU, Marlin W4 down, moe_sum unchanged.
++        assert input_dtype is None and not apply_router_weight_on_input and bias1 is None
++        intermediate_cache1 = fn_w3.gate_up(gate_up_input, topk_ids, expert_map)
++    else:
++      intermediate_cache1 = ops.moe_wna16_marlin_gemm(
+         gate_up_input,
+         intermediate_cache1,
+         w1,
+diff -ruN a/vllm/model_executor/layers/fused_moe/fn_w3moe.py b/vllm/model_executor/layers/fused_moe/fn_w3moe.py
+--- a/vllm/model_executor/layers/fused_moe/fn_w3moe.py	1970-01-01 05:30:00
++++ b/vllm/model_executor/layers/fused_moe/fn_w3moe.py	2026-10-29 20:00:36
+@@ -0,0 +1,158 @@
++"""FN W3 MoE (patch 0016): routed-expert gate/up on the lead's weight-major/lane W3 CUDA kernel (k5_cuda_ext), with
++vLLM's native SiLU, Marlin W4 down projection and moe_sum unchanged.
++
++Opt-in with VLLM_FN_W3MOE=1 (VLLM_FN_W3MOE_SYNTH=1 additionally clamps a W4 checkpoint to W3 codes: speed tests only). The checkpoint must be the W3-in-W4-container model (gate/up GPTQ codes q in 4..11,
++i.e. W3 codes q - 8 in [-4, 3], symmetric, g128). At load, process_weights_after_loading hands each MoE layer to
++convert_layer() BEFORE the Marlin repack: the local experts' gate/up codes are repacked to the kernel's 3-bit format
++on the GPU, then (after the repack) the layer's Marlin w13 is swapped for a tiny placeholder so its memory is freed.
++_fused_marlin_moe looks the placeholder up and calls gate_up() in place of the first Marlin GEMM. Prefill and decode
++both use the same W3 codes (chunks of <= 1024 tokens). One shared workspace per device: every call runs on the
++current stream in layer order, so no two calls overlap.
++"""
++from __future__ import annotations
++
++import os
++
++import torch
++
++GROUP, BITS, MAX_M = 128, 3, 1024
++_REG: dict[int, "W3Experts"] = {}
++_WS: dict[tuple, dict] = {}
++
++
++def enabled() -> bool:
++    return os.environ.get("VLLM_FN_W3MOE") == "1"
++
++
++def _ext():
++    import k5_cuda_ext
++    return k5_cuda_ext
++
++
++# ---- packing: torch port of k5ops.packing.pack_codes_weightmajor(codes, bits=3, layout='lane') ----
++def _a_coordinate(lane: int, element: int) -> tuple[int, int]:
++    return (lane // 4 + (8 if element % 4 >= 2 else 0),
++            2 * (lane % 4) + (element & 1) + (8 if element >= 4 else 0))
++
++
++def pack_weightmajor_lane(codes: torch.Tensor, bits: int = BITS) -> torch.Tensor:
++    """codes uint8 [E, N, K] offset-binary (< 2**bits), N % 64 == 0, K % 64 == 0 ->
++    int32 [E, N/64, K/64, 4, 4, 2*bits] (bit-identical to the numpy reference)."""
++    E, N, K = codes.shape
++    assert N % 64 == 0 and K % 64 == 0, (N, K)
++    dev = codes.device
++    rows = torch.empty(4, 4, 32, 8, dtype=torch.long)
++    cols = torch.empty(4, 4, 32, 8, dtype=torch.long)
++    for ks in range(4):
++        for nw in range(4):
++            for lane in range(32):
++                for el in range(8):
++                    n, k = _a_coordinate(lane, el)
++                    rows[ks, nw, lane, el] = nw * 16 + n
++                    cols[ks, nw, lane, el] = ks * 16 + k
++    rows, cols = rows.to(dev), cols.to(dev)
++    base = codes.reshape(E, N // 64, 64, K // 64, 64).permute(0, 1, 3, 2, 4)        # [E, Nt, Kt, 64n, 64k]
++    f = base[:, :, :, rows, cols]                                                       # [E, Nt, Kt, 4, 4, 32, 8]
++    vals = f.reshape(E, N // 64, K // 64, 4, 4, 4, 64).to(torch.int64)
++    out = torch.zeros(vals.shape[:-1] + (2 * bits,), dtype=torch.int64, device=dev)
++    for i in range(64):
++        w, s = divmod(i * bits, 32)
++        v = vals[..., i]
++        out[..., w] |= (v << s) & 0xFFFFFFFF
++        if s + bits > 32:
++            out[..., w + 1] |= v >> (32 - s)
++    out = torch.where(out >= 2 ** 31, out - 2 ** 32, out).to(torch.int32)
++    return out.reshape(E, N // 64, K // 64, 4, 4, 8 * bits)
++
++
++class W3Experts:
++    """Packed W3 gate/up for one MoE layer's local experts."""
++
++    def __init__(self, q: torch.Tensor, scales: torch.Tensor, E: int, N: int, K: int):
++        self.q, self.scales, self.E, self.N, self.K = q, scales, E, N, K
++        self.placeholder: torch.Tensor | None = None
++
++    def _ws(self, dev):
++        key = (dev, self.E, self.N)
++        if key not in _WS:
++            R = MAX_M * 10
++            cap = min(R, self.E) + R // 8
++            z = lambda *s: torch.zeros(*s, device=dev, dtype=torch.int32)  # noqa: E731
++            _WS[key] = dict(counts=z(self.E), slots=z(self.E * R), te=z(cap), tr=z(cap), nt=z(1),
++                            sorted=z(cap * 8), padded=z(1),
++                            y=torch.empty(R, self.N, device=dev, dtype=torch.bfloat16))
++        return _WS[key]
++
++    def gate_up(self, x: torch.Tensor, topk_ids: torch.Tensor, expert_map: torch.Tensor | None) -> torch.Tensor:
++        """x [M, K] bf16, topk_ids [M, topk] global ids -> gate_up [M*topk, N] bf16 (rows token*topk+k)."""
++        ext = _ext()
++        M, topk = topk_ids.shape
++        assert topk <= 10 and x.dtype == torch.bfloat16 and x.shape == (M, self.K)
++        ws = self._ws(x.device)
++        ids = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
++        if expert_map is None:
++            emap = getattr(self, "_identity", None)
++            if emap is None or emap.device != x.device:
++                emap = self._identity = torch.arange(self.E, device=x.device, dtype=torch.int32)
++        else:
++            emap = expert_map if expert_map.dtype == torch.int32 else expert_map.to(torch.int32)
++        out = None if M <= MAX_M else torch.empty(M * topk, self.N, device=x.device, dtype=torch.bfloat16)
++        for m0 in range(0, M, MAX_M):
++            m1 = min(M, m0 + MAX_M)
++            xs, idc = x[m0:m1].contiguous(), ids[m0:m1].contiguous()
++            R = (m1 - m0) * topk
++            y = ws["y"][:R]
++            ext.routes(idc, emap, ws["counts"], ws["slots"], ws["te"], ws["tr"], ws["nt"], ws["sorted"],
++                       ws["padded"], 8)
++            ext.gate_up(xs, self.q, self.scales, ws["slots"], ws["counts"], ws["te"], ws["tr"], ws["nt"], y,
++                        topk, GROUP, BITS, False, 0, True)
++            if out is None:
++                return y                     # consumed by the activation before the next MoE call reuses it
++            out[m0 * topk:m1 * topk].copy_(y)
++        return out
++
++
++def convert_layer(layer) -> W3Experts | None:
++    """Called at the start of process_weights_after_loading (GPTQ K-first layout, before any repack)."""
++    if not enabled():
++        return None
++    qw = layer.w13_qweight.data                    # [E, K/8, 2N] int32, nibble i of word k8 = row 8*k8+i
++    sc = layer.w13_scales.data                     # [E, K/g, 2N]
++    E, K8, N = qw.shape
++    K = K8 * 8
++    sh = torch.arange(0, 32, 4, device=qw.device, dtype=torch.int32)
++    parts = []
++    for e0 in range(0, E, 16):                     # bounded temporaries (load-time headroom is small on L4)
++        q = ((qw[e0:e0 + 16].unsqueeze(2) >> sh.view(1, 1, 8, 1)) & 15).reshape(-1, K, N)   # [e, K, 2N]
++        if os.environ.get("VLLM_FN_W3MOE_SYNTH") == "1":
++            # SPEED/MEMORY TESTS ONLY: clamp a W4 checkpoint's codes into the W3 range (model output is not valid).
++            q = q.clamp(4, 11)
++        lo, hi = int(q.min()), int(q.max())
++        if lo < 4 or hi > 11:
++            raise RuntimeError(f"VLLM_FN_W3MOE=1 but MoE gate/up codes span [{lo}, {hi}], not W3 [4, 11]: "
++                               "load the W3-in-W4-container checkpoint")
++        codes = (q - 4).to(torch.uint8).transpose(1, 2).contiguous()               # [e, 2N, K] offset-binary 0..7
++        del q
++        parts.append(pack_weightmajor_lane(codes))
++        del codes
++    packed = torch.cat(parts)
++    del parts
++    scales = sc.to(torch.bfloat16).contiguous()                                    # [E, K/g, 2N]
++    assert scales.shape == (E, K // GROUP, N), scales.shape
++    if not torch.equal(scales.to(sc.dtype), sc):
++        raise RuntimeError("W3 scales are not BF16-representable")
++    return W3Experts(packed.contiguous(), scales, E, N, K)
++
++
++def install_placeholder(layer, w3: W3Experts) -> None:
++    """After the Marlin repack: free the Marlin gate/up weights, keep a tiny tensor with the shape checks it needs."""
++    w = layer.w13_qweight
++    E, K16 = w.shape[0], w.shape[1]
++    ph = torch.zeros(E, K16, 1, dtype=w.dtype, device=w.device)
++    w.data = ph
++    w3.placeholder = ph
++    _REG[ph.data_ptr()] = w3
++
++
++def lookup(w1: torch.Tensor) -> W3Experts | None:
++    return _REG.get(w1.data_ptr()) if _REG else None
+diff -ruN a/vllm/model_executor/layers/quantization/auto_gptq.py b/vllm/model_executor/layers/quantization/auto_gptq.py
+--- a/vllm/model_executor/layers/quantization/auto_gptq.py	2026-10-29 18:57:28
++++ b/vllm/model_executor/layers/quantization/auto_gptq.py	2026-10-29 18:57:28
+@@ -626,6 +626,9 @@
+             layer.register_parameter("w2_bias", None)
+             w2_bias = None
+ 
++        from vllm.model_executor.layers.fused_moe import fn_w3moe
++
++        fn_w3 = fn_w3moe.convert_layer(layer)  # FN patch 0016 (VLLM_FN_W3MOE=1)
+         # Normalize GPTQ K-first layout to canonical N-first format.
+         w13 = layer.w13_qweight.data.transpose(1, 2).contiguous()
+         w2 = layer.w2_qweight.data.transpose(1, 2).contiguous()
+@@ -682,6 +685,8 @@
+         replace_or_register("w13_qzeros", w13_qzeros)
+         replace_or_register("w2_qzeros", w2_qzeros)
+ 
++        if fn_w3 is not None:
++            fn_w3moe.install_placeholder(layer, fn_w3)
+         # The modular kernel reads w13_weight/w2_weight; marlin keeps *_qweight.
+         layer.w13_weight = layer.w13_qweight
+         layer.w2_weight = layer.w2_qweight

@@ -1,0 +1,53 @@
+--- a/vllm/v1/core/sched/scheduler.py	2026-11-01 20:21:53
++++ b/vllm/v1/core/sched/scheduler.py	2026-11-01 20:21:53
+@@ -84,6 +84,9 @@
+ logger = init_logger(__name__)
+ 
+ 
++_FN_OFFLOAD_V4 = os.environ.get("VLLM_FN_OFFLOAD_V4") == "1"
++
++
+ class Scheduler(SchedulerInterface):
+     def __init__(
+         self,
+@@ -348,6 +351,7 @@
+             ),
+         )
+         self._fn_step_ledger = K5StepLedger.from_env()
++        self._fn_offload_v4_endpoint_hits = 0
+         # Native deferred frees used to be enabled only for asynchronous KV
+         # consumers. Output-end leases also need an explicit completion fence:
+         # ordinary async PP can already have consumed the stop token in a newer
+@@ -579,9 +583,14 @@
+         if connector is not None and connector.supports_divergent_local_hybrid_hits:
+             return self.kv_cache_manager.get_computed_blocks_for_connector(request)
+ 
++        # patch 0030 (VLLM_FN_OFFLOAD_V4=1): keep V4 exact output-end hits
++        # with a host-offload connector. The scheduler then ignores the
++        # connector for that request, so the private endpoint tail is never
++        # mixed with a block-aligned host load.
+         blocks, num_local, shared_prefix_boundary = (
+             self.kv_cache_manager.get_computed_blocks(
+-                request, allow_output_end=connector is None
++                request,
++                allow_output_end=connector is None or _FN_OFFLOAD_V4,
+             )
+         )
+         return blocks, num_local, shared_prefix_boundary, False
+@@ -1027,6 +1036,16 @@
+                         )
+                         if request.skip_reading_prefix_cache:
+                             ext_tokens, load_kv_async = 0, False
++                        if (
++                            _FN_OFFLOAD_V4
++                            and ext_tokens is not None
++                            and getattr(new_computed_blocks, "exact_state_boundary", None)
++                            is not None
++                        ):
++                            # The exact endpoint is the newest state of this
++                            # conversation; a host hit can only be older.
++                            ext_tokens, load_kv_async = 0, False
++                            self._fn_offload_v4_endpoint_hits += 1
+ 
+                         if ext_tokens is None:
+                             # The request cannot be scheduled because

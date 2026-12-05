@@ -1,0 +1,301 @@
+--- a/vllm/v1/core/k5_checkpoint_lifecycle.py
++++ b/vllm/v1/core/k5_checkpoint_lifecycle.py
+@@ -16,8 +16,9 @@
+ from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING
+ 
++from vllm.logger import init_logger
++from vllm.v1.core.k5_output_end_diagnostics import OutputEndDiagnostics
+ from vllm.v1.core.k5_prefix_identity import exact_text_prefix_digest
+-from vllm.logger import init_logger
+ from vllm.v1.core.k5_task_protocol import K5TaskError, validate_task_id
+ from vllm.v1.core.kv_cache_utils import (
+     BlockHashWithGroupId,
+@@ -34,6 +35,7 @@
+ 
+ if TYPE_CHECKING:
+     from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
++
+ 
+ logger = init_logger(__name__)
+ 
+@@ -177,6 +179,7 @@
+         )
+         self.leases: dict[tuple[str, str], CheckpointLease] = {}
+         self.counters: Counter[str] = Counter()
++        self.diagnostics = OutputEndDiagnostics.from_env()
+         self._clock = 0
+         self._counters_logged = 0.0
+         self._generations = [0] * self.pool.num_gpu_blocks
+@@ -527,6 +530,8 @@
+             return None  # Native grid path already represents this exact state.
+         digest = self._exact_prefix_digest(request, boundary)
+         if digest is None:
++            if boundary > request.num_tokens:
++                self.counters["output_end_unknown_input_tokens"] += 1
+             self.counters["output_end_unsupported_or_unknown_tokens"] += 1
+             return None
+         frozen: list[FrozenBlockStamp] = []
+@@ -577,6 +582,7 @@
+             ))
+         if len({stamp.block.block_id for stamp in frozen}) != len(frozen):
+             return None
++        self.diagnostics.remember(task_id, digest, request, boundary)
+         return OutputEndCheckpoint(
+             request.request_id, task_id, boundary, digest, tuple(tables),
+             tuple(frozen), tuple(witnesses),
+@@ -613,10 +619,16 @@
+         endpoint = lease.endpoint
+         # Never round down an endpoint to satisfy a shorter prompt. It is a
+         # recurrent snapshot at ONE exact position, not a range of positions.
+-        if not native_hit < endpoint.boundary <= max_length:
+-            return None
+-        if self._exact_prefix_digest(request, endpoint.boundary) != endpoint.prefix_digest:
++        if native_hit >= endpoint.boundary:
++            return None
++        if (endpoint.boundary > max_length or
++                self._exact_prefix_digest(request, endpoint.boundary) != endpoint.prefix_digest):
+             self.counters["output_end_prefix_miss"] += 1
++            event = self.diagnostics.prefix_miss(
++                task_id, endpoint.prefix_digest, request, endpoint.boundary,
++                max_length, native_hit,
++            )
++            self.counters["output_end_prefix_miss_" + event["reason"]] += 1
+             return None
+         self.counters["output_end_hit"] += 1
+         self.counters["output_end_extra_hit_tokens"] += endpoint.boundary - native_hit
+@@ -650,7 +662,7 @@
+         return self._exact_prefix_digest(request, boundary) == snapshot.prefix_digest
+ 
+     def _log_counters(self) -> None:
+-        """At most once a minute, at request end: outcomes for run analysis."""
++        """Preserve the supplied smoke kit's once-per-minute counter line."""
+         now = time.monotonic()
+         if now - self._counters_logged < 60:
+             return
+@@ -672,6 +684,22 @@
+             RequestStatus.FINISHED_REPETITION,
+         )
+         if normal_finish and self.policy.output_end:
++            # Original engine status, BEFORE any frontend tool-parser rewrite.
++            # In-flight *tokens* are not silently interpreted as batches.
++            delta = request.num_computed_tokens - request.num_tokens
++            category = "unknown" if delta > 0 else "through_stop" if delta == 0 else "before_stop"
++            self.counters["output_end_finish_" + request.status.name.lower()] += 1
++            self.counters["output_end_position_" + category] += 1
++            self.diagnostics.emit(dict(
++                event="output_end_native_finish", status=request.status.name,
++                known_tokens=request.num_tokens,
++                scheduled_boundary=request.num_computed_tokens,
++                committed_boundary=request.num_computed_tokens - request.num_in_flight_tokens,
++                in_flight_input_tokens=request.num_in_flight_tokens,
++                output_placeholders=request.num_output_placeholders,
++                last_sched_seq=request.last_sched_seq,
++                deferred_free=deferred, position=category,
++            ))
+             candidate = self._make_output_end_candidate(request)
+             if candidate is not None:
+                 if deferred:
+@@ -752,6 +780,7 @@
+         self.sweep_terminal_tasks()
+ 
+     def close(self) -> None:
++        self.diagnostics.clear()
+         self._pending_output_end_requests.clear()
+         self._pending_output_end_batches.clear()
+         for owner in list(self.leases):
+@@ -765,6 +794,7 @@
+                 raise K5TaskError("K5 task registry is full; use a new engine run")
+             record = self.tasks[task_id] = TaskRecord()
+         record.terminal = True
++        self.diagnostics.forget_task(task_id)
+         record.purge |= purge
+         free_before = self.pool.get_num_free_blocks()
+         for owner, lease in list(self.leases.items()):
+@@ -816,6 +846,11 @@
+             "reserve_blocks": self.reserve,
+             "counters": dict(self.counters),
+             "output_end_enabled": self.policy.output_end,
++            "prefix_diagnostic_bytes": self.diagnostics.bytes_used,
++            "endpoint_diagnostic_logs": self.diagnostics.logs_emitted,
++            "endpoint_diagnostic_logs_suppressed": self.diagnostics.logs_suppressed,
++            "pool_total_blocks": self.pool.num_gpu_blocks,
++            "pool_free_blocks": self.pool.get_num_free_blocks(),
+             "output_end_pending_fences": len(self._pending_output_end_batches),
+         }
+         if record is not None:
+diff --git a/vllm/v1/core/k5_output_end_diagnostics.py b/vllm/v1/core/k5_output_end_diagnostics.py
+new file mode 100644
+index 0000000..e85f048
+--- /dev/null
++++ b/vllm/v1/core/k5_output_end_diagnostics.py
+@@ -0,0 +1,145 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Bounded, opt-in endpoint diagnostics. NEVER used to authorize cache reuse.
++
++Private packed token IDs are kept only in process memory, under a strict byte
++and entry cap. Logs contain counts/categories only: no token IDs, request IDs,
++task IDs, cache salts, digests or prompt text. Eviction loses diagnostics, not a
++checkpoint. Exact SHA identity remains the independent adoption gate.
++"""
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++from array import array
++from collections import OrderedDict
++from dataclasses import dataclass, field
++from typing import TYPE_CHECKING
++
++from vllm.logger import init_logger
++
++if TYPE_CHECKING:
++    from vllm.v1.request import Request
++
++logger = init_logger(__name__)
++
++
++def _salt_identity(salt: str | None) -> bytes:
++    return hashlib.sha256(b"none" if salt is None else b"text\0" + salt.encode()).digest()
++
++
++@dataclass(frozen=True)
++class PrefixWitness:
++    tokens: bytes = field(repr=False)
++    salt: bytes = field(repr=False)
++
++
++class OutputEndDiagnostics:
++    """LRU witnesses and deduplicated, bounded structured log records.
++
++    Both pending and published captures share this one budget. Metadata is also
++    bounded by max_entries. No reference to Request or its token list survives.
++    """
++
++    def __init__(self, *, enabled: bool = False, max_bytes: int = 16 << 20,
++                 max_entries: int = 4096, max_logs: int = 4096) -> None:
++        if not 0 <= max_bytes <= 256 << 20:
++            raise ValueError("prefix diagnostic budget must be in [0, 256 MiB]")
++        if not 1 <= max_entries <= 65536 or not 0 <= max_logs <= 1_000_000:
++            raise ValueError("invalid endpoint diagnostic entry/log limit")
++        self.enabled = enabled
++        self.max_bytes = max_bytes
++        self.max_entries = max_entries
++        self.max_logs = max_logs
++        self.bytes_used = 0
++        self.logs_emitted = 0
++        self.logs_suppressed = 0
++        self._witnesses: OrderedDict[tuple[str, bytes], PrefixWitness] = OrderedDict()
++        self._seen: OrderedDict[tuple[bytes, bytes, str], None] = OrderedDict()
++
++    @classmethod
++    def from_env(cls) -> OutputEndDiagnostics:
++        return cls(
++            enabled=os.getenv("VLLM_K5_OUTPUT_END_DIAGNOSTICS", "0") == "1",
++            max_bytes=int(os.getenv("VLLM_K5_PREFIX_DIAG_MAX_BYTES", str(16 << 20))),
++            max_entries=int(os.getenv("VLLM_K5_PREFIX_DIAG_MAX_ENTRIES", "4096")),
++            max_logs=int(os.getenv("VLLM_K5_ENDPOINT_DIAG_MAX_LOGS", "4096")),
++        )
++
++    def remember(self, task_id: str, digest: bytes, request: Request, boundary: int) -> None:
++        if not self.enabled or not 0 < boundary <= request.num_tokens:
++            return
++        size = boundary * 4
++        if size > self.max_bytes:
++            return
++        key = (task_id, digest)
++        old = self._witnesses.pop(key, None)
++        if old is not None:
++            self.bytes_used -= len(old.tokens)
++        while self._witnesses and (
++            self.bytes_used + size > self.max_bytes or len(self._witnesses) >= self.max_entries
++        ):
++            _, removed = self._witnesses.popitem(last=False)
++            self.bytes_used -= len(removed.tokens)
++        ids = array("I", (request.all_token_ids[i] for i in range(boundary)))
++        if ids.itemsize != 4:
++            raise RuntimeError("endpoint diagnostics require 32-bit unsigned arrays")
++        # Native endianness is intentional: never serialized or transported.
++        witness = PrefixWitness(ids.tobytes(), _salt_identity(request.cache_salt))
++        self._witnesses[key] = witness
++        self.bytes_used += len(witness.tokens)
++
++    def prefix_miss(self, task_id: str, digest: bytes, request: Request,
++                    boundary: int, max_length: int, native_hit: int) -> dict:
++        witness = self._witnesses.get((task_id, digest))
++        matched = None
++        reason = "diagnostic_unavailable"
++        if witness is not None:
++            ids = memoryview(witness.tokens).cast("I")
++            matched = 0
++            for i in range(min(len(ids), request.num_tokens)):
++                if ids[i] != request.all_token_ids[i]:
++                    break
++                matched += 1
++            if _salt_identity(request.cache_salt) != witness.salt:
++                reason = "cache_salt_mismatch"
++            elif matched < min(boundary, request.num_tokens):
++                reason = "token_mismatch"
++            elif request.num_tokens < boundary:
++                reason = "prompt_shorter"
++            elif max_length < boundary:
++                reason = "insufficient_reusable_length"
++            else:
++                reason = "unsupported_identity"
++        event = dict(event="output_end_prefix_miss", reason=reason,
++                     matched_tokens=matched, endpoint_tokens=boundary,
++                     prompt_tokens=request.num_tokens, max_reusable_tokens=max_length,
++                     native_hit_tokens=native_hit)
++        # Retries from the scheduler may revisit a waiting request every step.
++        key = (hashlib.sha256(request.request_id.encode()).digest(), digest, reason)
++        if self.enabled and key not in self._seen:
++            self._seen[key] = None
++            while len(self._seen) > self.max_entries:
++                self._seen.popitem(last=False)
++            self.emit(event)
++        return event
++
++    def emit(self, event: dict) -> None:
++        if not self.enabled:
++            return
++        if self.logs_emitted >= self.max_logs:
++            self.logs_suppressed += 1
++            return
++        logger.info("K5 endpoint diagnostic %s", json.dumps(event, sort_keys=True))
++        self.logs_emitted += 1
++
++    def forget_task(self, task_id: str) -> None:
++        for key in tuple(self._witnesses):
++            if key[0] == task_id:
++                self.bytes_used -= len(self._witnesses.pop(key).tokens)
++
++    def clear(self) -> None:
++        self._witnesses.clear()
++        self._seen.clear()
++        self.bytes_used = 0
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 89d2a33..aeff000 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -348,6 +348,19 @@ class Scheduler(SchedulerInterface):
+             ),
+         )
+         self._fn_step_ledger = K5StepLedger.from_env()
++        # Native deferred frees used to be enabled only for asynchronous KV
++        # consumers. Output-end leases also need an explicit completion fence:
++        # ordinary async PP can already have consumed the stop token in a newer
++        # forward when its predecessor's stop result reaches the scheduler.
++        # Preserve native behavior when the endpoint feature is off. No extra
++        # snapshot/copy or token reconstruction is introduced here.
++        lifecycle = self.kv_cache_manager.coordinator.k5_lifecycle
++        if (
++            lifecycle is not None
++            and lifecycle.policy.output_end
++            and vllm_config.max_concurrent_batches > 1
++        ):
++            self.defer_block_free = True
+         # Mamba managers already account for their speculative state blocks.
+         num_spec_decode_tokens = (
+             1 + self.num_spec_tokens + self.num_lookahead_tokens

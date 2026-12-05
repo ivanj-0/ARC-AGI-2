@@ -1,0 +1,353 @@
+diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
+index d64e51b..d82ab72 100644
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -939,11 +939,38 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
+         # Checked again in Qwen4ExpModelState; rejecting it here keeps the
+         # engine from loading weights first.
+         if text_config.ple_layer_ids and parallel_config.pipeline_parallel_size > 1:
+-            raise NotImplementedError(
+-                "Qwen4Exp N-gram PLE embedding requires pipeline_parallel_size=1 "
+-                "because non-first pipeline ranks do not receive the raw input_ids "
+-                "it needs. Please run with PP=1."
++            from vllm.models.qwen4_exp.common.pp_ownership import (
++                check_ple_placement,
++                pp_enabled_by_env,
++            )
++
++            if not pp_enabled_by_env():
++                raise NotImplementedError(
++                    "Qwen4Exp N-gram PLE embedding requires "
++                    "pipeline_parallel_size=1 because non-first pipeline ranks "
++                    "do not receive the raw input_ids it needs. Set "
++                    "VLLM_QWEN4EXP_PP=1 to run PP>1 with every PLE layer on "
++                    "pipeline rank 0, or run with PP=1."
++                )
++            if (
++                parallel_config.tensor_parallel_size > 1
++                and (
++                    parallel_config.enable_hc_sp
++                    or parallel_config.use_sequence_parallel_moe
++                )
++            ):
++                raise ValueError(
++                    "Qwen4Exp GR/PLE sequence parallelism (--enable-hc-sp, or "
++                    "automatic with sequence-parallel MoE) requires PP=1"
++                )
++            from vllm.distributed.utils import get_pp_indices
++
++            rank0_start, rank0_end = get_pp_indices(
++                int(text_config.num_hidden_layers),
++                0,
++                parallel_config.pipeline_parallel_size,
+             )
++            check_ple_placement(text_config.ple_layer_ids, rank0_start, rank0_end)
+         multimodal_config = vllm_config.model_config.multimodal_config
+         if multimodal_config is not None and multimodal_config.language_model_only:
+             _strip_qwen4_exp_mrope(vllm_config.model_config)
+diff --git a/vllm/models/qwen4_exp/common/pp_ownership.py b/vllm/models/qwen4_exp/common/pp_ownership.py
+new file mode 100644
+index 0000000..665be99
+--- /dev/null
++++ b/vllm/models/qwen4_exp/common/pp_ownership.py
+@@ -0,0 +1,105 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Pipeline-stage ownership rules for Qwen4Exp (torch-free, unit-testable).
++
++Everything here is plain Python so it can be tested without a GPU or torch.
++
++Master switch: ``VLLM_QWEN4EXP_PP=1``. Unset (default) means stock v0.32.0
++behavior: the PLE/PP refusals stay, and every pipeline rank builds the vocab
++embedding and the LM head.
++
++``text_config.ple_layer_ids`` are **1-based** (the model tests
++``layer_idx + 1 in ple_layer_ids``); ``ple_layer_indices`` converts to 0-based.
++"""
++
++import os
++from collections.abc import Iterable, Sequence
++
++ENV_PP = "VLLM_QWEN4EXP_PP"
++
++
++def pp_enabled_by_env() -> bool:
++    return os.environ.get(ENV_PP, "0").strip().lower() in ("1", "true", "yes", "on")
++
++
++def ple_layer_indices(ple_layer_ids: Iterable[int]) -> list[int]:
++    """1-based checkpoint ids -> 0-based decoder-layer indices."""
++    return sorted({int(i) - 1 for i in ple_layer_ids})
++
++
++def stage_owns_any(indices: Sequence[int], start: int, end: int) -> bool:
++    return any(start <= i < end for i in indices)
++
++
++def ple_all_on_stage(indices: Sequence[int], start: int, end: int) -> bool:
++    """True when every PLE layer lies in [start, end). Empty -> True."""
++    return all(start <= i < end for i in indices)
++
++
++def check_ple_placement(
++    ple_layer_ids: Iterable[int], rank0_start: int, rank0_end: int
++) -> None:
++    """Raise NotImplementedError unless all PLE layers live on pipeline rank 0.
++
++    Rank 0 is the only stage whose runner receives raw token ids with PLE history
++    in the stock V2 runner (the later-stage alternative is vllm#61016, see
++    patches/0004).
++    """
++    idx = ple_layer_indices(ple_layer_ids)
++    if idx and not ple_all_on_stage(idx, rank0_start, rank0_end):
++        raise NotImplementedError(
++            "Qwen4Exp N-gram PLE embedding requires every PLE layer to live on "
++            f"pipeline rank 0 (layers {rank0_start}..{rank0_end - 1}), but PLE "
++            f"layers are at {idx}. Give rank 0 more layers via "
++            "VLLM_PP_LAYER_PARTITION, or run with PP=1."
++        )
++
++
++def owns_embed_tokens(
++    *,
++    pp_world_size: int,
++    is_first_rank: bool,
++    is_last_rank: bool,
++    needs_target_embed_on_last: bool = False,
++    enabled: bool | None = None,
++) -> bool:
++    """Whether this pipeline rank builds ``embed_tokens``.
++
++    Stock v0.32.0 builds it everywhere (0.592 GiB per rank at TP2, unused on
++    later stages). With the switch on, only the first stage keeps it; the last
++    stage also keeps it when a drafter shares the target embedding.
++    """
++    if enabled is None:
++        enabled = pp_enabled_by_env()
++    if pp_world_size <= 1 or not enabled:
++        return True
++    if is_first_rank:
++        return True
++    return bool(is_last_rank and needs_target_embed_on_last)
++
++
++def owns_lm_head(
++    *,
++    pp_world_size: int,
++    is_last_rank: bool,
++    tie_word_embeddings: bool = False,
++    enabled: bool | None = None,
++) -> bool:
++    """Whether this pipeline rank builds ``lm_head`` (last stage only)."""
++    if enabled is None:
++        enabled = pp_enabled_by_env()
++    if pp_world_size <= 1 or not enabled:
++        return True
++    if tie_word_embeddings:
++        raise NotImplementedError(
++            "Qwen4Exp stage-owned vocab with tie_word_embeddings=True is not "
++            "supported under PP"
++        )
++    return bool(is_last_rank)
++
++
++def stage_uses_ngram_embedding(
++    ple_layer_ids: Iterable[int], start_layer: int, end_layer: int
++) -> bool:
++    """Whether this stage's model state must prepare PLE n-gram inputs."""
++    return stage_owns_any(ple_layer_indices(ple_layer_ids), start_layer, end_layer)
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index 2fb056b..d870e7a 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -13,6 +13,7 @@ from vllm import envs
+ from vllm.config import VllmConfig
+ from vllm.distributed import get_pp_group
+ from vllm.forward_context import get_forward_context, is_forward_context_available
++from vllm.logger import init_logger
+ from vllm.model_executor.layers.fused_moe.utils import (
+     is_model_fused_shared_expert_compatible,
+ )
+@@ -60,6 +61,7 @@ from vllm.model_executor.models.qwen3_vl import (
+ )
+ from vllm.model_executor.models.utils import (
+     AutoWeightsLoader,
++    PPMissingLayer,
+     StageMissingLayer,
+     WeightsMapper,
+     _merge_multimodal_embeddings,
+@@ -68,6 +70,7 @@ from vllm.model_executor.models.utils import (
+     make_layers,
+     maybe_fuse_shared_experts,
+     maybe_prefix,
++    spec_decode_needs_target_embed,
+ )
+ from vllm.models.common.ops.sequence_parallel import (
+     sp_all_gather,
+@@ -82,12 +85,15 @@ from vllm.tokenizers.registry import cached_tokenizer_from_config
+ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+ from vllm.v1.kv_cache_interface import MambaSpec
+ 
++from ..common.pp_ownership import owns_embed_tokens, owns_lm_head
+ from .hyperconnection import GatedResidual, HyperConnectionConfig
+ from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
+ from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
+ from .ple_layer import Qwen4ExpPLELayer
+ from .qsa import Qwen4ExpQSAAttention
+ 
++logger = init_logger(__name__)
++
+ # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
+ # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
+ _QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
+@@ -433,7 +439,23 @@ class Qwen4ExpModel(nn.Module):
+             if layer_type in _QSA_LAYER_TYPES
+             and getattr(config, "indexer_n_heads", None) is not None
+         )
+-        self.embed_tokens = VocabParallelEmbedding(self.vocab_size, config.hidden_size)
++        # Stage-owned vocabulary (VLLM_QWEN4EXP_PP=1, PP>1): only the first stage
++        # holds the input embedding (the last one too when a drafter shares it).
++        # Stock builds it on every rank: 0.592 GiB/rank unused at TP2.
++        pp_group = get_pp_group()
++        if owns_embed_tokens(
++            pp_world_size=pp_group.world_size,
++            is_first_rank=pp_group.is_first_rank,
++            is_last_rank=pp_group.is_last_rank,
++            needs_target_embed_on_last=spec_decode_needs_target_embed(
++                vllm_config, include_mtp=True
++            ),
++        ):
++            self.embed_tokens = VocabParallelEmbedding(
++                self.vocab_size, config.hidden_size
++            )
++        else:
++            self.embed_tokens = PPMissingLayer()
+ 
+         def get_layer(prefix: str) -> Qwen4ExpDecoderLayer:
+             layer_idx = extract_layer_index(prefix)
+@@ -734,11 +756,19 @@ class Qwen4ExpForCausalLM(
+         self.model = Qwen4ExpModel(
+             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
+         )
+-        self.lm_head = ParallelLMHead(
+-            config.vocab_size,
+-            config.hidden_size,
+-            prefix=maybe_prefix(prefix, "lm_head"),
+-        )
++        if owns_lm_head(
++            pp_world_size=get_pp_group().world_size,
++            is_last_rank=get_pp_group().is_last_rank,
++            tie_word_embeddings=bool(getattr(config, "tie_word_embeddings", False)),
++        ):
++            self.lm_head = ParallelLMHead(
++                config.vocab_size,
++                config.hidden_size,
++                prefix=maybe_prefix(prefix, "lm_head"),
++            )
++        else:
++            # Logits exist on the last pipeline stage only.
++            self.lm_head = PPMissingLayer()
+         self.logits_processor = LogitsProcessor(config.vocab_size)
+         self.make_empty_intermediate_tensors = (
+             self.model.make_empty_intermediate_tensors
+@@ -928,7 +958,46 @@ class Qwen4ExpForCausalLM(
+             self,
+             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
+         )
+-        return loader.load_weights(weights, mapper=mapper)
++        loaded = loader.load_weights(weights, mapper=mapper)
++        self._log_pp_stage_summary()
++        return loaded
++
++    def _log_pp_stage_summary(self) -> None:
++        """One log line per PP rank: what this stage holds (GPU vs pinned host)."""
++        pp_group = get_pp_group()
++        if pp_group.world_size <= 1:
++            return
++        gpu = {"embed_tokens": 0, "lm_head": 0, "ple_side": 0, "layers": 0, "other": 0}
++        host = 0
++        for name, param in self.named_parameters():
++            nbytes = param.numel() * param.element_size()
++            if param.device.type == "cpu":
++                host += nbytes
++            elif ".embed_tokens." in name:
++                gpu["embed_tokens"] += nbytes
++            elif name.startswith("lm_head."):
++                gpu["lm_head"] += nbytes
++            elif ".ple." in name:
++                gpu["ple_side"] += nbytes
++            elif ".layers." in name:
++                gpu["layers"] += nbytes
++            else:
++                gpu["other"] += nbytes
++        gib = 1 << 30
++        stage_layers = self.model.layers[self.model.start_layer : self.model.end_layer]
++        logger.info(
++            "Qwen4Exp PP stage %d/%d layers [%d,%d) embed_tokens=%s lm_head=%s "
++            "ple_here=%s | GPU param GiB: %s | pinned-host param GiB: %.3f",
++            pp_group.rank_in_group,
++            pp_group.world_size,
++            self.model.start_layer,
++            self.model.end_layer,
++            not isinstance(self.model.embed_tokens, PPMissingLayer),
++            not isinstance(self.lm_head, PPMissingLayer),
++            any(getattr(layer, "ple", None) is not None for layer in stage_layers),
++            ", ".join(f"{k}={v / gib:.3f}" for k, v in gpu.items()),
++            host / gib,
++        )
+ 
+ 
+ class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
+diff --git a/vllm/models/qwen4_exp/nvidia/model_state.py b/vllm/models/qwen4_exp/nvidia/model_state.py
+index 2461685..45cad24 100644
+--- a/vllm/models/qwen4_exp/nvidia/model_state.py
++++ b/vllm/models/qwen4_exp/nvidia/model_state.py
+@@ -8,6 +8,12 @@ import torch
+ import torch.nn as nn
+ 
+ from vllm.config import VllmConfig
++from vllm.distributed import get_pp_group
++from vllm.distributed.utils import get_pp_indices
++from vllm.models.qwen4_exp.common.pp_ownership import (
++    pp_enabled_by_env,
++    stage_uses_ngram_embedding,
++)
+ from vllm.v1.worker.gpu.input_batch import InputBatch
+ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+@@ -27,19 +33,27 @@ class Qwen4ExpModelState(MambaHybridModelState):
+         super().__init__(vllm_config, model, encoder_cache, device)
+         config = self.model_config.hf_text_config
+         self.uses_ngram_embedding = bool(config.ple_layer_ids)
++        pp_size = vllm_config.parallel_config.pipeline_parallel_size
++        if self.uses_ngram_embedding and pp_size > 1:
++            if not pp_enabled_by_env():
++                raise RuntimeError(
++                    "N-gram PLE embedding requires pipeline_parallel_size=1 "
++                    "unless VLLM_QWEN4EXP_PP=1 (PLE layers must then all be on "
++                    "pipeline rank 0; checked in the Qwen4Exp config)."
++                )
++            # Only a stage that owns a PLE layer prepares n-gram inputs; later
++            # stages carry no PLE module and need neither raw ids nor history.
++            start, end = get_pp_indices(
++                int(config.num_hidden_layers), get_pp_group().rank_in_group, pp_size
++            )
++            self.uses_ngram_embedding = stage_uses_ngram_embedding(
++                config.ple_layer_ids, start, end
++            )
+         if not self.uses_ngram_embedding:
+             self.ngram_context_len = 0
+             self.ngram_eos_token_id = 0
+             return
+ 
+-        if vllm_config.parallel_config.pipeline_parallel_size > 1:
+-            raise RuntimeError(
+-                "N-gram PLE embedding currently requires "
+-                "pipeline_parallel_size=1 because non-first pipeline ranks do "
+-                "not receive the raw input_ids required by PLE. Please run "
+-                "with PP=1."
+-            )
+-
+         self.ngram_context_len = int(config.ngram_size) - 1
+         if self.ngram_context_len <= 0:
+             raise ValueError("N-gram embedding requires context length >= 1.")

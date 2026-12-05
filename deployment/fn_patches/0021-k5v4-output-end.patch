@@ -1,0 +1,2666 @@
+diff -ruN a/vllm/engine/protocol.py b/vllm/engine/protocol.py
+--- a/vllm/engine/protocol.py	2026-10-30 14:07:36
++++ b/vllm/engine/protocol.py	2026-10-31 11:16:07
+@@ -199,6 +199,16 @@
+         """Sleep the engine."""
+         ...
+ 
++    async def fn_task_terminal(
++        self, task_id: str, purge: bool = False
++    ) -> list[dict]:
++        """Close an ARC task on every engine managed by this frontend."""
++        raise NotImplementedError
++
++    async def fn_task_stats(self, task_id: str) -> list[dict]:
++        """Read task ownership after native deferred frees are drained."""
++        raise NotImplementedError
++
+     @abstractmethod
+     async def release_kv_cache_memory(self) -> None:
+         """Discard KV cache physical GPU memory. Requires a completed pause."""
+diff -ruN a/vllm/entrypoints/serve/__init__.py b/vllm/entrypoints/serve/__init__.py
+--- a/vllm/entrypoints/serve/__init__.py	2026-10-30 14:07:36
++++ b/vllm/entrypoints/serve/__init__.py	2026-10-31 11:16:07
+@@ -39,6 +39,12 @@
+ 
+     attach_tokenize_router(app)
+ 
++    from vllm.entrypoints.serve.k5_tasks.api_router import (
++        attach_router as attach_k5_task_router,
++    )
++
++    attach_k5_task_router(app)
++
+ 
+ def register_vllm_dev_api_routers(app: FastAPI):
+     logger.warning(
+diff -ruN a/vllm/entrypoints/serve/k5_tasks/__init__.py b/vllm/entrypoints/serve/k5_tasks/__init__.py
+--- a/vllm/entrypoints/serve/k5_tasks/__init__.py	1970-01-01 05:30:00
++++ b/vllm/entrypoints/serve/k5_tasks/__init__.py	2026-10-31 11:16:07
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+diff -ruN a/vllm/entrypoints/serve/k5_tasks/api_router.py b/vllm/entrypoints/serve/k5_tasks/api_router.py
+--- a/vllm/entrypoints/serve/k5_tasks/api_router.py	1970-01-01 05:30:00
++++ b/vllm/entrypoints/serve/k5_tasks/api_router.py	2026-10-31 11:16:07
+@@ -0,0 +1,81 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Opt-in, authenticated task lifecycle operations on the native scheduler."""
++
++import os
++from typing import Annotated
++
++from fastapi import APIRouter, FastAPI, Header, HTTPException, Request
++from pydantic import BaseModel, ConfigDict, Field
++
++from vllm import envs
++from vllm.v1.core.k5_task_protocol import K5TaskError, validate_task_id
++
++router = APIRouter(prefix="/v1/k5/tasks")
++
++
++class TaskQuery(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++    task_id: str = Field(max_length=165, strict=True)
++
++
++class TaskTerminal(TaskQuery):
++    purge: bool = Field(default=False, strict=True)
++
++
++def _validate(task_id: str, namespace: str) -> None:
++    try:
++        validate_task_id(task_id, namespace)
++    except K5TaskError as error:
++        raise HTTPException(status_code=400, detail=str(error)) from error
++
++
++def _response(task_id: str, results: list[dict]) -> dict:
++    if not results or any(not row.get("enabled", False) for row in results):
++        raise HTTPException(
++            status_code=409, detail="K5 checkpoint lifecycle is not enabled"
++        )
++    return {"task_id": task_id, "engines": results}
++
++
++@router.post("/terminal")
++async def task_terminal(
++    body: TaskTerminal,
++    request: Request,
++    namespace: Annotated[str, Header(alias="X-K5-Task-Namespace")],
++) -> dict:
++    _validate(body.task_id, namespace)
++    results = await request.app.state.engine_client.fn_task_terminal(
++        body.task_id, body.purge
++    )
++    return _response(body.task_id, results)
++
++
++@router.post("/stats")
++async def task_stats(
++    body: TaskQuery,
++    request: Request,
++    namespace: Annotated[str, Header(alias="X-K5-Task-Namespace")],
++) -> dict:
++    _validate(body.task_id, namespace)
++    results = await request.app.state.engine_client.fn_task_stats(body.task_id)
++    return _response(body.task_id, results)
++
++
++def attach_router(app: FastAPI) -> None:
++    if os.environ.get("VLLM_K5_TASK_API") != "1":
++        return
++    # The existing middleware protects /v1 and uses the same CLI-over-env rule.
++    # Refuse to expose task state on a server without authentication configured.
++    args = app.state.args
++    tokens = getattr(args, "api_key", None) or [envs.VLLM_API_KEY]
++    if isinstance(tokens, str):
++        tokens = [tokens]
++    if not tokens or any(
++        not isinstance(token, str) or not token.strip() or token == "local-runtime"
++        for token in tokens
++    ):
++        raise ValueError(
++            "VLLM_K5_TASK_API=1 requires an explicit non-placeholder server API key"
++        )
++    app.include_router(router)
+diff -ruN a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
+--- a/vllm/v1/core/block_pool.py	2026-10-30 14:07:36
++++ b/vllm/v1/core/block_pool.py	2026-10-31 11:16:07
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from collections.abc import Callable, Iterable, Sequence
+-from typing import Any
++from typing import TYPE_CHECKING, Any
+ 
+ from vllm.distributed.kv_events import (
+     MEDIUM_GPU,
+@@ -29,6 +29,9 @@
+ )
+ from vllm.v1.request import Request
+ 
++if TYPE_CHECKING:
++    from vllm.v1.core.k5_checkpoint_lifecycle import CompleteCheckpointLifecycle
++
+ logger = init_logger(__name__)
+ 
+ 
+@@ -194,6 +197,7 @@
+         # Callbacks for blocks released with ``unpin_blocks`` whose contents
+         # are still being read until the pool reuses them.
+         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
++        self.k5_lifecycle: CompleteCheckpointLifecycle | None = None
+ 
+     def get_cached_block(
+         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
+@@ -598,6 +602,9 @@
+         if not block_hashes:
+             return []
+ 
++        if self.k5_lifecycle is not None:
++            self.k5_lifecycle.on_cache_mutation()
++
+         removed_hashes: list[BlockHashWithGroupId] = []
+         for block_hash in block_hashes:
+             if (
+@@ -662,6 +669,8 @@
+         for block_hash in self._remove_cached_block_hashes(src_block):
+             # `num_tokens` only applies to the first (primary) insertion.
+             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
++        if self.k5_lifecycle is not None:
++            self.k5_lifecycle.on_hashes_moved(src_block, dst_block)
+ 
+     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+         """Get new blocks from the free block pool.
+@@ -680,6 +689,10 @@
+ 
+         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+ 
++        if self.k5_lifecycle is not None:
++            for block in ret:
++                self.k5_lifecycle.on_reuse(block)
++
+         if self._reuse_watchers:
+             self._notify_reuse(ret)
+ 
+@@ -844,6 +857,8 @@
+             return False
+ 
+         # Remove all hashes so that no new blocks will hit.
++        if self.k5_lifecycle is not None:
++            self.k5_lifecycle.on_cache_mutation()
+         self.cached_block_hash_to_block = BlockHashToBlockMap()
+         self.cached_block_hashes_by_block.clear()
+         if self._reuse_watchers:
+diff -ruN a/vllm/v1/core/k5_checkpoint_lifecycle.py b/vllm/v1/core/k5_checkpoint_lifecycle.py
+--- a/vllm/v1/core/k5_checkpoint_lifecycle.py	1970-01-01 05:30:00
++++ b/vllm/v1/core/k5_checkpoint_lifecycle.py	2026-10-31 11:16:07
+@@ -0,0 +1,846 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Bounded ownership of committed hybrid checkpoints for the K5 runtime.
++
++This module owns extra references, never GPU state. Native request and CoW
++references continue to follow the scheduler's existing completion fences.
++"""
++
++from __future__ import annotations
++
++import math
++import os
++import time
++from collections import Counter
++from collections.abc import Callable, Sequence
++from dataclasses import dataclass, field
++from typing import TYPE_CHECKING
++
++from vllm.v1.core.k5_prefix_identity import exact_text_prefix_digest
++from vllm.logger import init_logger
++from vllm.v1.core.k5_task_protocol import K5TaskError, validate_task_id
++from vllm.v1.core.kv_cache_utils import (
++    BlockHashWithGroupId,
++    KVCacheBlock,
++    get_block_hash,
++    get_group_id,
++)
++from vllm.v1.core.single_type_kv_cache_manager import (
++    CircularBufferManager,
++    FullAttentionManager,
++    MambaManager,
++)
++from vllm.v1.request import Request, RequestStatus
++
++if TYPE_CHECKING:
++    from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
++
++logger = init_logger(__name__)
++
++
++@dataclass(frozen=True)
++class CheckpointPolicy:
++    max_fraction: float = 0.05
++    reserve_fraction: float = 0.10
++    retain_tasks: bool = False
++    max_tasks: int = 4096
++    output_end: bool = False
++
++    def __post_init__(self) -> None:
++        for value in (self.max_fraction, self.reserve_fraction):
++            if not math.isfinite(value) or not 0 <= value <= 1:
++                raise ValueError("K5 pin fractions must be finite and in [0, 1]")
++        if self.max_fraction + self.reserve_fraction > 1:
++            raise ValueError("K5 pin cap plus free reserve exceeds the pool")
++        if self.max_tasks < 1:
++            raise ValueError("VLLM_K5_MAX_TASKS must be positive")
++
++    @classmethod
++    def from_env(cls) -> CheckpointPolicy:
++        return cls(
++            max_fraction=float(os.getenv("VLLM_K5_PIN_MAX_FRAC", "0.05")),
++            reserve_fraction=float(os.getenv("VLLM_K5_PIN_RESERVE_FRAC", "0.10")),
++            retain_tasks=os.getenv("VLLM_K5_RETAIN_TASK_CHECKPOINT", "0") == "1",
++            max_tasks=int(os.getenv("VLLM_K5_MAX_TASKS", "4096")),
++            output_end=os.getenv("VLLM_K5_OUTPUT_END_CHECKPOINTS", "0") == "1",
++        )
++
++
++@dataclass(frozen=True)
++class BlockStamp:
++    block: KVCacheBlock
++    key: BlockHashWithGroupId
++    generation: int
++    boundary: int
++
++
++@dataclass(frozen=True)
++class FrozenBlockStamp:
++    """A quiescent, privately owned physical snapshot, not a native hash entry.
++
++    No rounded block hash is assigned. The exact prefix key lives only in the
++    lifecycle's task-scoped endpoint lease. Consumers must copy before writing.
++    """
++
++    block: KVCacheBlock
++    generation: int
++    boundary: int
++    group_id: int
++
++
++@dataclass(frozen=True)
++class OutputEndCheckpoint:
++    request_id: str
++    task_id: str
++    boundary: int
++    prefix_digest: bytes
++    blocks: tuple[tuple[KVCacheBlock, ...], ...]
++    frozen: tuple[FrozenBlockStamp, ...]
++    attention: tuple[BlockStamp, ...]
++
++
++@dataclass
++class CheckpointLease:
++    states: tuple[BlockStamp | FrozenBlockStamp, ...]
++    attention: tuple[BlockStamp, ...]
++    boundary: int
++    age: int
++    task_id: str | None
++    endpoint: OutputEndCheckpoint | None = None
++
++
++@dataclass
++class TaskRecord:
++    requests: set[str] = field(default_factory=set)
++    blocks: set[int] = field(default_factory=set)
++    terminal: bool = False
++    purge: bool = False
++    released_references: int = 0
++    released_physical_blocks: int = 0
++    evicted_entries: int = 0
++    pending_batches: set[int] = field(default_factory=set)
++
++
++@dataclass
++class BlockOwnership:
++    stamp: BlockStamp
++    owners: set[str | None] = field(default_factory=set)
++
++
++class CompleteCheckpointLifecycle:
++    """Scheduler-thread-owned leases for complete hybrid checkpoints.
++
++    Grid checkpoints keep the V3 behavior. Opt-in output-end leases freeze the
++    actual terminal state, including circular state and attention tail, at its
++    exact processed position. Native CoW protects every writable resume tail.
++    Full attention history is witnessed, not pinned; losing it revokes a lease.
++    """
++
++    def __init__(
++        self, coordinator: KVCacheCoordinator, policy: CheckpointPolicy | None = None
++    ) -> None:
++        self.coordinator = coordinator
++        self.pool = coordinator.block_pool
++        self.policy = policy or CheckpointPolicy.from_env()
++        self.managers = coordinator.single_type_managers
++        self.recurrent = tuple(m for m in self.managers if isinstance(m, MambaManager))
++        self.attention = tuple(
++            m
++            for m in self.managers
++            if isinstance(m, FullAttentionManager)
++            and not isinstance(m, CircularBufferManager)
++        )
++        if not self.recurrent or not self.attention:
++            raise ValueError("K5 checkpoints require Mamba and full-attention groups")
++        if (
++            coordinator.eagle_group_ids
++            or coordinator.num_reprefillable_tokens
++            or any(m.mamba_cache_mode != "align" for m in self.recurrent)
++            or any(m.num_speculative_blocks for m in self.recurrent)
++            or len({m.block_size for m in self.recurrent}) != 1
++            or any(m.block_pool is not self.pool for m in self.managers)
++            or any(
++                not isinstance(m, (MambaManager, FullAttentionManager))
++                for m in self.managers
++            )
++        ):
++            raise ValueError(
++                "K5 leases support one shared pool, uniform align Mamba, full "
++                "attention and circular buffers without speculative decoding"
++            )
++        if os.getenv("VLLM_FN_PIN_CKPT", "0") == "1":
++            raise ValueError("Do not stack K5 complete leases with 0018 v1/v2 pins")
++        self.block_size = self.recurrent[0].block_size
++        self.cap = math.floor(self.policy.max_fraction * self.pool.num_gpu_blocks)
++        self.reserve = math.ceil(
++            self.policy.reserve_fraction * self.pool.num_gpu_blocks
++        )
++        self.leases: dict[tuple[str, str], CheckpointLease] = {}
++        self.counters: Counter[str] = Counter()
++        self._clock = 0
++        self._counters_logged = 0.0
++        self._generations = [0] * self.pool.num_gpu_blocks
++        self._ownership: dict[int, BlockOwnership] = {}
++        self._requests: dict[str, str | None] = {}
++        self.tasks: dict[str, TaskRecord] = {}
++        self._pending_purges: set[str] = set()
++        self._deferred_frees: dict[int, tuple[set[str], list[KVCacheBlock]]] = {}
++        # Native hash mutations, not scheduler ticks, invalidate this memo.
++        # This avoids scanning every retained attention prefix twice for each
++        # decode row while still seeing a destructive mutation in the same step.
++        self._cache_epoch = 0
++        self._validated_epoch = -1
++        # Candidate references are already owned by the native deferred-free
++        # batch. They become leases ONLY after that batch's completion fence.
++        self._pending_output_end_requests: dict[str, OutputEndCheckpoint] = {}
++        self._pending_output_end_batches: dict[int, OutputEndCheckpoint] = {}
++        # No extra references: retire 0006 hashes only after their committed
++        # lease is replaced/revoked, never when a tentative hash is registered.
++        self._decode_hash_retirements: dict[int, BlockStamp] = {}
++        if self.policy.output_end and (
++            not self.policy.retain_tasks
++            or any(m.dcp_world_size != 1 or m.pcp_world_size != 1 for m in self.managers)
++        ):
++            raise ValueError(
++                "K5 output-end checkpoints require task retention and no DCP/PCP"
++            )
++
++    @property
++    def unique_blocks(self) -> int:
++        return len({s.block.block_id for x in self.leases.values() for s in x.states})
++
++    @property
++    def references(self) -> int:
++        return sum(len(x.states) for x in self.leases.values())
++
++    def _stamp(self, block: KVCacheBlock) -> BlockStamp | None:
++        if block.is_null or block.block_hash is None:
++            return None
++        boundary = block.block_hash_num_tokens
++        if boundary is None:
++            return None
++        return BlockStamp(
++            block, block.block_hash, self._generations[block.block_id], boundary
++        )
++
++    def _valid(self, stamp: BlockStamp | FrozenBlockStamp) -> bool:
++        block = stamp.block
++        if isinstance(stamp, FrozenBlockStamp):
++            # Generation changes before allocation can overwrite the bytes.
++            # A pending candidate may have ref_cnt == 0 immediately after its
++            # native fence returns references, before _offer touches it again.
++            return not block.is_null and (
++                self._generations[block.block_id] == stamp.generation
++            )
++        return (
++            self._generations[block.block_id] == stamp.generation
++            and block.block_hash == stamp.key
++            and block.block_hash_num_tokens == stamp.boundary
++            and self.pool.cached_block_hash_to_block.contain(stamp.key, block.block_id)
++        )
++
++    def on_reuse(self, block: KVCacheBlock) -> None:
++        """Forget ownership before native allocation recycles a physical block."""
++        self.on_cache_mutation()
++        record = self._ownership.pop(block.block_id, None)
++        if record:
++            for owner in record.owners:
++                if owner is not None:
++                    self.tasks[owner].blocks.discard(block.block_id)
++        self._generations[block.block_id] += 1
++
++    def on_cache_mutation(self) -> None:
++        """Invalidate cached validation before native removal, rekey or reset."""
++        self._cache_epoch += 1
++
++    def register_request(self, request: Request) -> None:
++        args = request.sampling_params.extra_args if request.sampling_params else None
++        task_id = args.get("k5_task_id") if args else None
++        if task_id is not None:
++            task_id = validate_task_id(task_id)
++        rid = request.request_id
++        if rid in self._requests:
++            if self._requests[rid] != task_id:
++                raise K5TaskError("A request cannot change its K5 task identity")
++            return
++        if task_id is not None:
++            record = self.tasks.get(task_id)
++            if record is None:
++                if len(self.tasks) >= self.policy.max_tasks:
++                    raise K5TaskError("K5 task registry is full; use a new engine run")
++                record = self.tasks[task_id] = TaskRecord()
++            if record.terminal:
++                raise K5TaskError("The K5 task is already terminal")
++            record.requests.add(rid)
++        self._requests[rid] = task_id
++
++    def on_hashes_moved(self, source: KVCacheBlock, destination: KVCacheBlock) -> None:
++        """Follow native producer CoW identity; neither copy nor retain state."""
++        current = self._ownership.pop(source.block_id, None)
++        if current is None:
++            return
++        stamp = self._stamp(destination)
++        for owner in current.owners:
++            if owner is not None:
++                self.tasks[owner].blocks.discard(source.block_id)
++        if (
++            stamp is None
++            or current.stamp.key != stamp.key
++            or current.stamp.generation != self._generations[source.block_id]
++        ):
++            return
++        self._ownership[destination.block_id] = BlockOwnership(stamp, current.owners)
++        for owner in current.owners:
++            if owner is not None:
++                self.tasks[owner].blocks.add(destination.block_id)
++
++    def observe_request(self, request_id: str) -> None:
++        """Record current native ownership without retaining additional blocks."""
++        owner = self._requests.get(request_id)
++        for manager in self.managers:
++            for block in manager.req_to_blocks.get(request_id, ()):
++                stamp = self._stamp(block)
++                if stamp is None:
++                    continue
++                current = self._ownership.get(block.block_id)
++                if current is None or current.stamp != stamp:
++                    if current is not None:
++                        for old in current.owners:
++                            if old is not None:
++                                self.tasks[old].blocks.discard(block.block_id)
++                    current = self._ownership[block.block_id] = BlockOwnership(stamp)
++                current.owners.add(owner)
++                if owner is not None:
++                    self.tasks[owner].blocks.add(block.block_id)
++
++    def _detach(self, owner: tuple[str, str]) -> list[KVCacheBlock]:
++        lease = self.leases.pop(owner, None)
++        return [] if lease is None else [s.block for s in lease.states]
++
++    def defer_decode_hash_retirement(self, block: KVCacheBlock, key: object) -> bool:
++        stamp = self._stamp(block)
++        if stamp is None or stamp.key != key or not self._valid(stamp):
++            return False
++        if not any(stamp in lease.states for lease in self.leases.values()):
++            return False
++        self._decode_hash_retirements[block.block_id] = stamp
++        self.counters["decode_hash_retirement_deferred"] += 1
++        return True
++
++    def _drain_decode_hash_retirements(self) -> None:
++        if not self._decode_hash_retirements:
++            return
++        protected = {
++            (s.block.block_id, s.generation, s.key)
++            for lease in self.leases.values() for s in lease.states
++            if isinstance(s, BlockStamp)
++        }
++        for block_id, stamp in tuple(self._decode_hash_retirements.items()):
++            if not self._valid(stamp):
++                self._decode_hash_retirements.pop(block_id)
++            elif (block_id, stamp.generation, stamp.key) not in protected:
++                self._decode_hash_retirements.pop(block_id)
++                self.pool._maybe_evict_cached_block(stamp.block)
++                self.counters["decode_hash_retirement_completed"] += 1
++
++    def _drop(self, owner: tuple[str, str], reason: str) -> int:
++        blocks = self._detach(owner)
++        if blocks:
++            self.pool.free_blocks(blocks)
++            self.counters["drop_" + reason] += 1
++        self._drain_decode_hash_retirements()
++        return len(blocks)
++
++    def reap_invalid(self) -> None:
++        if self._validated_epoch == self._cache_epoch:
++            return
++        for owner, lease in list(self.leases.items()):
++            if not all(self._valid(s) for s in (*lease.states, *lease.attention)):
++                self._drop(owner, "invalid")
++        self._validated_epoch = self._cache_epoch
++
++    def capture_committed(self, request_id: str, processed_tokens: int) -> bool:
++        """Acquire a complete native state before processed-token retirement.
++
++        processed_tokens must exclude all in-flight tokens. The caller is the
++        same coordinator path that decides a native state is safe to retire.
++        """
++        self.observe_request(request_id)
++        task_id = self._requests.get(request_id)
++        if task_id is not None and self.tasks[task_id].terminal:
++            return False
++        self.reap_invalid()
++        if not self.cap or processed_tokens < self.block_size:
++            return False
++        arrays = [m.req_to_blocks.get(request_id, ()) for m in self.recurrent]
++        stop = min(processed_tokens // self.block_size, *(len(a) for a in arrays))
++        for index in range(stop - 1, -1, -1):
++            boundary = (index + 1) * self.block_size
++            states = tuple(self._stamp(a[index]) for a in arrays)
++            if any(s is None for s in states):
++                continue
++            # All states were present; narrow without fabricating cache entries.
++            checked = tuple(s for s in states if s is not None)
++            if any(
++                s.boundary != boundary
++                or s.block.ref_cnt <= 0
++                or get_group_id(s.key) != m.kv_cache_group_id
++                or not self._valid(s)
++                for m, s in zip(self.recurrent, checked)
++            ):
++                continue
++            if len({get_block_hash(s.key) for s in checked}) != 1:
++                continue
++            if len({s.block.block_id for s in checked}) != len(checked):
++                continue
++            witnesses: list[BlockStamp] = []
++            for manager in self.attention:
++                if boundary % manager.block_size:
++                    break
++                blocks = manager.req_to_blocks.get(request_id, ())
++                count = boundary // manager.block_size
++                if len(blocks) < count:
++                    break
++                entries = [self._stamp(b) for b in blocks[:count]]
++                if any(s is None or not self._valid(s) for s in entries):
++                    break
++                valid_entries = [s for s in entries if s is not None]
++                if get_block_hash(valid_entries[-1].key) != get_block_hash(
++                    checked[0].key
++                ):
++                    break
++                witnesses.extend(valid_entries)
++            else:
++                return self._offer(request_id, checked, tuple(witnesses), boundary)
++        return False
++
++    def _offer(
++        self,
++        request_id: str,
++        states: tuple[BlockStamp | FrozenBlockStamp, ...],
++        attention: tuple[BlockStamp, ...],
++        boundary: int,
++        *,
++        endpoint: OutputEndCheckpoint | None = None,
++        idle: bool = False,
++    ) -> bool:
++        task_id = endpoint.task_id if endpoint else self._requests.get(request_id)
++        if idle and task_id is None:
++            raise ValueError("An idle endpoint requires a task identity")
++        owner = ("task", task_id) if idle else ("request", request_id)
++        previous = self.leases.get(owner)
++        if previous and previous.states == states:
++            return True
++        idle_owner = ("task", task_id) if task_id is not None else None
++        replacements = {owner, idle_owner}
++        physical = {
++            s.block.block_id
++            for k, lease in self.leases.items()
++            if k not in replacements
++            for s in lease.states
++        }
++        physical.update(s.block.block_id for s in states)
++        # Deferred publication re-acquires blocks just returned by the native
++        # fence. Account for those free blocks, not merely the pre-touch count.
++        free_acquisitions = len({s.block.block_id for s in states if s.block.ref_cnt == 0})
++        if (
++            len(physical) > self.cap
++            or self.pool.get_num_free_blocks() - free_acquisitions <= self.reserve
++        ):
++            self.counters["denied_capacity"] += 1
++            return False
++        acquired: list[KVCacheBlock] = []
++        try:
++            for state in states:
++                before = state.block.ref_cnt
++                try:
++                    self.pool.touch([state.block])
++                except BaseException:
++                    # Native touch increments before its optional metrics hook.
++                    # Roll back that reference even if the hook itself failed.
++                    if state.block.ref_cnt == before + 1:
++                        acquired.append(state.block)
++                    raise
++                acquired.append(state.block)
++        except BaseException:
++            self.pool.free_blocks(acquired)
++            self.counters["acquire_rollback"] += 1
++            raise
++        self._clock += 1
++        age = previous.age if previous else self._clock
++        old = self._detach(owner)
++        if idle_owner is not None:
++            old.extend(self._detach(idle_owner))
++        self.leases[owner] = CheckpointLease(
++            states, attention, boundary, age, task_id, endpoint
++        )
++        if old:
++            self.pool.free_blocks(old)
++        self.counters["acquired"] += 1
++        self._drain_decode_hash_retirements()
++        return True
++
++    def reclaim_before_admission(self, demand: Callable[[], int]) -> int:
++        """Recount native demand after every whole-lease revocation."""
++        required = demand()
++        while self.reclaim_one_for_admission(required):
++            required = demand()
++        # The reserve is a retention preference, never another admission gate.
++        return required
++
++    def reclaim_one_for_admission(self, required: int) -> bool:
++        """Return whether the native caller must recompute its fit expression."""
++        # Mamba uses pool-size + 1 as a same-step visibility deferral sentinel.
++        # The null block also makes demand >= pool size impossible. Revoking
++        # retention cannot make either case fit and would destroy useful hits.
++        if required >= self.pool.num_gpu_blocks:
++            return False
++        before = self.references
++        self.reap_invalid()
++        if before != self.references:
++            return True
++        if (
++            not self.leases
++            or self.pool.get_num_free_blocks() >= required + self.reserve
++        ):
++            return False
++        newest = max(self.leases, key=lambda key: self.leases[key].age)
++        self._drop(newest, "admission")
++        return True
++
++    _exact_prefix_digest = staticmethod(exact_text_prefix_digest)
++
++    def _make_output_end_candidate(self, request: Request) -> OutputEndCheckpoint | None:
++        """Describe the terminal allocation; do NOT publish in-flight bytes.
++
++        num_computed_tokens is the scheduled endpoint, not necessarily committed
++        yet. A deferred candidate is only publishable after the native fence and
++        only if all inputs up to that endpoint are already known token IDs.
++        """
++        if not self.policy.output_end or not self.cap:
++            return None
++        task_id = self._requests.get(request.request_id)
++        if task_id is None or self.tasks[task_id].terminal:
++            return None
++        boundary = request.num_computed_tokens
++        if boundary % self.block_size == 0:
++            return None  # Native grid path already represents this exact state.
++        digest = self._exact_prefix_digest(request, boundary)
++        if digest is None:
++            self.counters["output_end_unsupported_or_unknown_tokens"] += 1
++            return None
++        frozen: list[FrozenBlockStamp] = []
++        witnesses: list[BlockStamp] = []
++        tables: list[tuple[KVCacheBlock, ...]] = []
++        for manager in self.managers:
++            blocks = manager.req_to_blocks.get(request.request_id, ())
++            if isinstance(manager, MambaManager):
++                index = (boundary - 1) // manager.block_size
++                if len(blocks) != index + 1:
++                    return None
++                block = blocks[index]
++                # The running-state column must not advertise a different
++                # recurrent position through the native hash map either.
++                if block.block_hash is not None and block.block_hash_num_tokens != boundary:
++                    self.counters["output_end_native_key_mismatch"] += 1
++                    return None
++                tables.append(tuple([self.pool.null_block] * index + [block]))
++            elif isinstance(manager, CircularBufferManager):
++                if len(blocks) != 1:
++                    return None
++                block = blocks[0]
++                tables.append((block,))
++            else:
++                count = (boundary + manager.block_size - 1) // manager.block_size
++                if len(blocks) < count:
++                    return None
++                tables.append(tuple(blocks[:count]))
++                full_count = boundary // manager.block_size
++                for index in range(full_count):
++                    stamp = self._stamp(blocks[index])
++                    if (
++                        stamp is None
++                        or stamp.boundary != (index + 1) * manager.block_size
++                        or get_group_id(stamp.key) != manager.kv_cache_group_id
++                        or not self._valid(stamp)
++                    ):
++                        return None
++                    witnesses.append(stamp)
++                if count == full_count:
++                    continue
++                block = blocks[-1] if len(blocks) == count else blocks[count - 1]
++            if block.is_null or block.ref_cnt <= 0:
++                return None
++            frozen.append(FrozenBlockStamp(
++                block, self._generations[block.block_id], boundary,
++                manager.kv_cache_group_id,
++            ))
++        if len({stamp.block.block_id for stamp in frozen}) != len(frozen):
++            return None
++        return OutputEndCheckpoint(
++            request.request_id, task_id, boundary, digest, tuple(tables),
++            tuple(frozen), tuple(witnesses),
++        )
++
++    def _publish_output_end(self, candidate: OutputEndCheckpoint, *, idle: bool) -> bool:
++        if self.tasks[candidate.task_id].terminal:
++            self.counters["output_end_terminal_discard"] += 1
++            return False
++        if not all(self._valid(s) for s in (*candidate.frozen, *candidate.attention)):
++            self.counters["output_end_invalid_discard"] += 1
++            return False
++        retained = self._offer(
++            candidate.request_id, candidate.frozen, candidate.attention,
++            candidate.boundary, endpoint=candidate, idle=idle,
++        )
++        if retained:
++            self.counters["output_end_published"] += 1
++        return retained
++
++    def lookup_output_end(
++        self, request: Request, max_length: int, native_hit: int
++    ) -> tuple[tuple[list[KVCacheBlock], ...], int, OutputEndCheckpoint] | None:
++        if not self.policy.output_end:
++            return None
++        args = request.sampling_params.extra_args if request.sampling_params else None
++        task_id = args.get("k5_task_id") if args else None
++        if task_id is None:
++            return None
++        self.reap_invalid()
++        lease = self.leases.get(("task", task_id))
++        if lease is None or lease.endpoint is None:
++            return None
++        endpoint = lease.endpoint
++        # Never round down an endpoint to satisfy a shorter prompt. It is a
++        # recurrent snapshot at ONE exact position, not a range of positions.
++        if not native_hit < endpoint.boundary <= max_length:
++            return None
++        if self._exact_prefix_digest(request, endpoint.boundary) != endpoint.prefix_digest:
++            self.counters["output_end_prefix_miss"] += 1
++            return None
++        self.counters["output_end_hit"] += 1
++        self.counters["output_end_extra_hit_tokens"] += endpoint.boundary - native_hit
++        return tuple(list(blocks) for blocks in endpoint.blocks), endpoint.boundary, endpoint
++
++    def valid_output_end_adoption(
++        self, request: Request, boundary: int,
++        blocks: tuple[Sequence[KVCacheBlock], ...],
++        snapshot: OutputEndCheckpoint | None,
++    ) -> bool:
++        """Revalidate an unretained lookup before any allocator mutation.
++
++        Admission may revoke the lease without overwriting its bytes; that is
++        safe. Recycling any generation, changing the prefix, or replacing a
++        block list is not. A lookup never grants permission to relabel state.
++        """
++        if not self.policy.output_end or not isinstance(snapshot, OutputEndCheckpoint):
++            return False
++        args = request.sampling_params.extra_args if request.sampling_params else None
++        task_id = args.get("k5_task_id") if args else None
++        if task_id != snapshot.task_id or boundary != snapshot.boundary:
++            return False
++        if len(blocks) != len(snapshot.blocks) or any(
++            len(actual) != len(expected)
++            or any(a is not b for a, b in zip(actual, expected))
++            for actual, expected in zip(blocks, snapshot.blocks)
++        ):
++            return False
++        if not all(self._valid(s) for s in (*snapshot.frozen, *snapshot.attention)):
++            return False
++        return self._exact_prefix_digest(request, boundary) == snapshot.prefix_digest
++
++    def _log_counters(self) -> None:
++        """At most once a minute, at request end: outcomes for run analysis."""
++        now = time.monotonic()
++        if now - self._counters_logged < 60:
++            return
++        self._counters_logged = now
++        logger.info("K5 lifecycle counters: %s unique_blocks=%d cap=%d",
++                    dict(self.counters), self.unique_blocks, self.cap)
++
++    def before_request_free(self, request: Request, *, deferred: bool = False) -> None:
++        self._log_counters()
++        rid = request.request_id
++        owner = ("request", rid)
++        self.capture_committed(
++            rid, max(0, request.num_computed_tokens - request.num_in_flight_tokens)
++        )
++        task_id = self._requests.get(rid)
++        normal_finish = request.status in (
++            RequestStatus.FINISHED_STOPPED,
++            RequestStatus.FINISHED_LENGTH_CAPPED,
++            RequestStatus.FINISHED_REPETITION,
++        )
++        if normal_finish and self.policy.output_end:
++            candidate = self._make_output_end_candidate(request)
++            if candidate is not None:
++                if deferred:
++                    self._pending_output_end_requests[rid] = candidate
++                    self.counters["output_end_pending_fence"] += 1
++                elif request.num_in_flight_tokens == 0:
++                    self._publish_output_end(candidate, idle=False)
++                else:
++                    self.counters["output_end_missing_fence"] += 1
++        if (
++            self.policy.retain_tasks
++            and task_id is not None
++            and normal_finish
++            and not self.tasks[task_id].terminal
++            and owner in self.leases
++        ):
++            idle_owner = ("task", task_id)
++            self._drop(idle_owner, "next_turn")
++            self.leases[idle_owner] = self.leases.pop(owner)
++        if request.is_finished():
++            self._requests.pop(rid, None)
++            if task_id is not None:
++                self.tasks[task_id].requests.discard(rid)
++
++    def pop_request_references(self, request_id: str) -> list[KVCacheBlock]:
++        """Transfer extra references to the caller's native free/fence path."""
++        blocks = self._detach(("request", request_id))
++        self._drain_decode_hash_retirements()
++        return blocks
++
++    def track_deferred_free(self, request: Request, blocks: list[KVCacheBlock]) -> None:
++        args = request.sampling_params.extra_args if request.sampling_params else None
++        task_id = args.get("k5_task_id") if args else None
++        candidate = self._pending_output_end_requests.pop(request.request_id, None)
++        if not blocks or task_id is None:
++            return
++        batch_id = id(blocks)
++        if candidate is not None:
++            # Only use candidates whose complete frozen state is actually held
++            # by this native completion batch.
++            owned = {b.block_id for b in blocks}
++            if all(stamp.block.block_id in owned for stamp in candidate.frozen):
++                self._pending_output_end_batches[batch_id] = candidate
++        self._deferred_frees[batch_id] = ({task_id}, blocks)
++        self.tasks[task_id].pending_batches.add(batch_id)
++
++    def track_deferred_cow(self, blocks: list[KVCacheBlock]) -> None:
++        owners: set[str] = set()
++        # Exact snapshots deliberately have no native hash ownership entry.
++        # Their copy references nevertheless count toward task completion until
++        # the *same* native copy fence returns them. This scan runs on copy
++        # batches only, not the decode hot path, and is bounded by the pin cap.
++        if blocks and self.policy.output_end:
++            copied_ids = {block.block_id for block in blocks}
++            for lease in self.leases.values():
++                if lease.endpoint is not None and lease.task_id is not None:
++                    if any(s.block.block_id in copied_ids for s in lease.states):
++                        owners.add(lease.task_id)
++        for block in blocks:
++            ownership = self._ownership.get(block.block_id)
++            if ownership is not None and self._valid(ownership.stamp):
++                owners.update(owner for owner in ownership.owners if owner is not None)
++        if owners:
++            batch_id = id(blocks)
++            self._deferred_frees[batch_id] = (owners, blocks)
++            for owner in owners:
++                self.tasks[owner].pending_batches.add(batch_id)
++
++    def complete_deferred_free(self, blocks: list[KVCacheBlock]) -> None:
++        """Called only after the scheduler's GPU fence returns these refs."""
++        candidate = self._pending_output_end_batches.pop(id(blocks), None)
++        if candidate is not None:
++            self._publish_output_end(candidate, idle=True)
++        pending = self._deferred_frees.pop(id(blocks), None)
++        if pending is not None:
++            for owner in pending[0]:
++                self.tasks[owner].pending_batches.discard(id(blocks))
++        self.sweep_terminal_tasks()
++
++    def close(self) -> None:
++        self._pending_output_end_requests.clear()
++        self._pending_output_end_batches.clear()
++        for owner in list(self.leases):
++            self._drop(owner, "reset")
++
++    def task_terminal(self, task_id: str, purge: bool = False) -> dict:
++        task_id = validate_task_id(task_id)
++        record = self.tasks.get(task_id)
++        if record is None:
++            if len(self.tasks) >= self.policy.max_tasks:
++                raise K5TaskError("K5 task registry is full; use a new engine run")
++            record = self.tasks[task_id] = TaskRecord()
++        record.terminal = True
++        record.purge |= purge
++        free_before = self.pool.get_num_free_blocks()
++        for owner, lease in list(self.leases.items()):
++            if lease.task_id == task_id:
++                record.released_references += self._drop(owner, "task_terminal")
++        record.released_physical_blocks += self.pool.get_num_free_blocks() - free_before
++        if record.purge:
++            self._pending_purges.add(task_id)
++        self.sweep_terminal_tasks()
++        return self.task_stats(task_id)
++
++    def sweep_terminal_tasks(self) -> None:
++        for task_id in tuple(self._pending_purges):
++            record = self.tasks[task_id]
++            deferred = False
++            for block_id in tuple(record.blocks):
++                ownership = self._ownership.get(block_id)
++                if ownership is None or not self._valid(ownership.stamp):
++                    record.blocks.discard(block_id)
++                    continue
++                # A shared prefix stays cached, including untagged consumers.
++                if ownership.owners != {task_id}:
++                    continue
++                block = ownership.stamp.block
++                if block.ref_cnt:
++                    deferred = True
++                    continue
++                if self.pool._maybe_evict_cached_block(block):
++                    record.evicted_entries += 1
++                    # It was already allocatable. Make this discarded private
++                    # content reusable before another task's useful hashes.
++                    self.pool.free_block_queue.remove(block)
++                    self.pool.free_block_queue.prepend_n([block])
++                record.blocks.discard(block_id)
++                self._ownership.pop(block_id, None)
++            if not record.requests and not record.pending_batches and not deferred:
++                self._pending_purges.discard(task_id)
++
++    def task_stats(self, task_id: str) -> dict:
++        task_id = validate_task_id(task_id)
++        record = self.tasks.get(task_id)
++        result = {
++            "enabled": True,
++            "task_id": task_id,
++            "known": record is not None,
++            "unique_pinned_blocks": self.unique_blocks,
++            "free_blocks": self.pool.get_num_free_blocks(),
++            "pin_cap_blocks": self.cap,
++            "reserve_blocks": self.reserve,
++            "counters": dict(self.counters),
++            "output_end_enabled": self.policy.output_end,
++            "output_end_pending_fences": len(self._pending_output_end_batches),
++        }
++        if record is not None:
++            private = [
++                self._ownership[b]
++                for b in record.blocks
++                if b in self._ownership
++                and self._ownership[b].owners == {task_id}
++                and self._valid(self._ownership[b].stamp)
++            ]
++            result.update(
++                terminal=record.terminal,
++                purge_requested=record.purge,
++                pending_active=len(record.requests),
++                deferred_blocks=len(
++                    {
++                        b.block_id
++                        for batch in record.pending_batches
++                        for b in self._deferred_frees[batch][1]
++                        if not b.is_null
++                    }
++                ),
++                private_cached_blocks=len(private),
++                released_references=record.released_references,
++                released_physical_blocks=record.released_physical_blocks,
++                evicted_entries=record.evicted_entries,
++            )
++        return result
+diff -ruN a/vllm/v1/core/k5_prefix_identity.py b/vllm/v1/core/k5_prefix_identity.py
+--- a/vllm/v1/core/k5_prefix_identity.py	1970-01-01 05:30:00
++++ b/vllm/v1/core/k5_prefix_identity.py	2026-10-31 11:16:07
+@@ -0,0 +1,43 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Exact text-prefix identity; no rounded cache grid and no token text logging."""
++from __future__ import annotations
++import hashlib
++import struct
++import sys
++from array import array
++from typing import TYPE_CHECKING
++if TYPE_CHECKING:
++    from vllm.v1.request import Request
++
++def exact_text_prefix_digest(request: Request, boundary: int) -> bytes | None:
++    """Hash exactly [0, boundary), including the native cache-salt namespace.
++
++    Runs at terminal capture, eligible follow-up lookup and pre-adoption
++    validation, never per token. Text-only scope is explicit: no guessed multimodal,
++    embedding, LoRA or externally-loaded state identity.
++    """
++    if (
++        boundary <= 0
++        or boundary > request.num_tokens
++        or request.prompt_embeds is not None
++        or request.mm_features
++        or request.lora_request is not None
++        or request.kv_transfer_params
++        or request.ec_transfer_params
++        or request.spec_token_ids
++        or request.num_stale_output_tokens
++    ):
++        return None
++    ids = array("I", request.all_token_ids[:boundary])
++    if ids.itemsize != 4:
++        raise RuntimeError("K5 exact token keys require 32-bit unsigned arrays")
++    if sys.byteorder != "little":
++        ids.byteswap()
++    salt = request.cache_salt
++    salt_bytes = b"" if salt is None else salt.encode("utf-8")
++    digest = hashlib.sha256(b"k5-output-end-v1\0")
++    digest.update(struct.pack("<QQ?", boundary, len(salt_bytes), salt is not None))
++    digest.update(salt_bytes)
++    digest.update(ids.tobytes())
++    return digest.digest()
+diff -ruN a/vllm/v1/core/k5_step_ledger.py b/vllm/v1/core/k5_step_ledger.py
+--- a/vllm/v1/core/k5_step_ledger.py	1970-01-01 05:30:00
++++ b/vllm/v1/core/k5_step_ledger.py	2026-10-31 11:16:07
+@@ -0,0 +1,215 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Opt-in scheduler intent receipts, with proven history and an unknown bucket.
++
++Rows are scheduled work, not accepted output tokens or GPU time. Text-only task
++history contains bounded exact-prefix fingerprints, never prompt text/tokens.
++"""
++from __future__ import annotations
++import json
++import os
++import time
++from collections import Counter, OrderedDict
++from dataclasses import dataclass
++from typing import TYPE_CHECKING
++from vllm.logger import init_logger
++from vllm.v1.core.k5_prefix_identity import exact_text_prefix_digest
++from vllm.v1.core.k5_task_protocol import validate_task_id
++if TYPE_CHECKING:
++    from vllm.v1.core.sched.output import SchedulerOutput
++    from vllm.v1.core.sched.scheduler import Scheduler
++    from vllm.v1.engine import EngineCoreOutputs
++    from vllm.v1.request import Request
++logger = init_logger(__name__)
++
++@dataclass
++class _RequestRows:
++    history_boundary: int | None
++    source: str
++    committed: int = 0
++
++@dataclass(frozen=True)
++class _History:
++    boundary: int
++    digest: bytes
++
++class K5StepLedger:
++    def __init__(self, path: str, *, history_capacity: int = 4096):
++        if not 1 <= history_capacity <= 65536:
++            raise ValueError("K5 ledger history capacity must be in [1, 65536]")
++        self.path = path.replace("{pid}", str(os.getpid()))
++        self.step_id = 0
++        self.pending: dict[int, int] = {}
++        self.fd: int | None = None
++        self.failed = False
++        self.history_capacity = history_capacity
++        self.history: OrderedDict[str, _History | None] = OrderedDict()
++        self.history_evicted = False
++        self.requests: dict[str, _RequestRows] = {}
++
++    @classmethod
++    def from_env(cls) -> K5StepLedger | None:
++        path = os.environ.get("VLLM_K5_STEP_LEDGER")
++        return cls(path, history_capacity=int(os.getenv("VLLM_K5_LEDGER_MAX_TASKS", "4096"))) if path else None
++
++    def _write(self, record: dict) -> None:
++        if self.failed:
++            return
++        try:
++            if self.fd is None:
++                self.fd = os.open(self.path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
++            record["schema"] = "k5_scheduler_step_v2"
++            record["pid"] = os.getpid()
++            record["monotonic_ns"] = time.monotonic_ns()
++            data = (json.dumps(record, separators=(",", ":")) + "\n").encode()
++            if os.write(self.fd, data) != len(data):
++                raise OSError("Short K5 step-ledger write")
++        except OSError:
++            self.failed = True
++            self.close()
++            logger.exception("K5 scheduler ledger disabled after write failure")
++
++    @staticmethod
++    def _task(request: Request) -> str | None:
++        params = getattr(request, "sampling_params", None)
++        args = getattr(params, "extra_args", None)
++        value = args.get("k5_task_id") if isinstance(args, dict) else None
++        try:
++            return validate_task_id(value)
++        except ValueError:
++            return None
++
++    def _remember(self, task: str, history: _History | None) -> None:
++        self.history[task] = history
++        self.history.move_to_end(task)
++        if len(self.history) > self.history_capacity:
++            self.history.popitem(last=False)
++            self.history_evicted = True
++
++    def _rows(self, request_id: str, request: Request) -> _RequestRows:
++        if request_id in self.requests:
++            return self.requests[request_id]
++        task = self._task(request)
++        boundary = None
++        source = "unclassified_no_task_identity"
++        if task is not None:
++            if task not in self.history:
++                # First observed in this ledger, NOT a claim of globally cold
++                # tokens. After any history eviction, absence proves nothing.
++                if not self.history_evicted:
++                    boundary, source = 0, "first_observed_task"
++                else:
++                    source = "unclassified_after_history_eviction"
++                self._remember(task, None)
++            else:
++                previous = self.history[task]
++                self.history.move_to_end(task)
++                if previous is not None and previous.boundary <= request.num_prompt_tokens and (
++                    exact_text_prefix_digest(request, previous.boundary) == previous.digest
++                ):
++                    boundary, source = previous.boundary, "verified_previous_processed_prefix"
++                else:
++                    source = "unclassified_nonmatching_or_pending_history"
++        rows = _RequestRows(boundary, source)
++        self.requests[request_id] = rows
++        return rows
++
++    @staticmethod
++    def _committed(request: Request) -> int:
++        return max(0, request.num_computed_tokens - getattr(request, "num_in_flight_tokens", 0))
++
++    def request_released(self, request: Request) -> None:
++        """Scheduler calls before free/preemption can erase the processed count."""
++        row = self.requests.get(request.request_id)
++        if row is not None and not getattr(request, "num_stale_output_tokens", 0):
++            row.committed = max(row.committed, self._committed(request))
++        if not request.is_finished():
++            return
++        task = self._task(request)
++        status = request.status.name
++        if task is not None and status in (
++            "FINISHED_STOPPED", "FINISHED_LENGTH_CAPPED", "FINISHED_REPETITION"
++        ):
++            boundary = min(self._committed(request), request.num_tokens)
++            digest = exact_text_prefix_digest(request, boundary)
++            if digest is not None:
++                self._remember(task, _History(boundary, digest))
++        self.requests.pop(request.request_id, None)
++
++    @staticmethod
++    def _pool(scheduler: Scheduler) -> dict:
++        manager = scheduler.kv_cache_manager
++        lifecycle = getattr(manager.coordinator, "k5_lifecycle", None)
++        return {
++            "free_blocks": manager.block_pool.get_num_free_blocks(),
++            "protected_unique_blocks": lifecycle.unique_blocks if lifecycle is not None else None,
++            "scheduled_fence": scheduler.sched_step_seq,
++            "processed_fence": scheduler.processed_step_seq,
++            "deferred_block_refs": sum(len(b) for _, b in scheduler.deferred_frees),
++        }
++
++    def scheduled(self, scheduler: Scheduler, output: SchedulerOutput) -> None:
++        self.step_id += 1
++        prefill = decode = prefill_requests = decode_requests = 0
++        fresh = replay = new_decode = unknown = 0
++        sources: Counter[str] = Counter()
++        for request_id, count in output.num_scheduled_tokens.items():
++            request = scheduler.requests[request_id]
++            row = self._rows(request_id, request)
++            start, end = request.num_computed_tokens, request.num_computed_tokens + count
++            prompt_end = request.num_prompt_tokens
++            replay_end = max(row.committed, row.history_boundary or 0)
++            replay_count = max(0, min(end, replay_end) - start)
++            prompt_count = max(0, min(end, prompt_end) - start)
++            remaining_prompt = max(0, min(end, prompt_end) - max(start, replay_end))
++            new_decode_count = max(0, end - max(start, prompt_end, replay_end))
++            replay += replay_count
++            new_decode += new_decode_count
++            if row.history_boundary is None:
++                unknown += remaining_prompt
++            else:
++                fresh += remaining_prompt
++            prefill += prompt_count
++            decode += count - prompt_count
++            prefill_requests += int(prompt_count > 0)
++            decode_requests += int(count > prompt_count)
++            sources[row.source] += 1
++        if output.total_num_scheduled_tokens:
++            self.pending[id(output)] = self.step_id
++        self._write({
++            "event": "scheduled_intent", "step_id": self.step_id,
++            "scheduled_token_rows": output.total_num_scheduled_tokens,
++            # Retain V1 axes for compatible readers; new disjoint V2 axes below.
++            "prefill_token_rows": prefill, "decode_or_verify_token_rows": decode,
++            "fresh_prefill_token_rows": fresh,
++            "replayed_history_token_rows": replay,
++            "new_decode_or_verify_token_rows": new_decode,
++            "unclassified_prompt_token_rows": unknown,
++            "classification_sources": dict(sources),
++            "classified_sum_matches_scheduled": fresh + replay + new_decode + unknown == output.total_num_scheduled_tokens,
++            "prefill_requests": prefill_requests, "decode_or_verify_requests": decode_requests,
++            "scheduled_draft_tokens": sum(len(tokens) for tokens in output.scheduled_spec_decode_tokens.values()),
++            "new_requests": len(output.scheduled_new_reqs),
++            "preempted_requests": len(output.preempted_req_ids or ()),
++            **self._pool(scheduler),
++        })
++
++    def completed(self, scheduler: Scheduler, output: SchedulerOutput,
++                  engine_outputs: dict[int, EngineCoreOutputs]) -> None:
++        for request_id in output.num_scheduled_tokens:
++            request = scheduler.requests.get(request_id)
++            row = self.requests.get(request_id)
++            if request is not None and row is not None and not getattr(request, "num_stale_output_tokens", 0):
++                row.committed = max(row.committed, self._committed(request))
++        step_id = self.pending.pop(id(output), None)
++        self._write({
++            "event": "output_processed", "step_id": step_id,
++            "scheduled_token_rows": output.total_num_scheduled_tokens,
++            "emitted_output_tokens": sum(len(row.new_token_ids) for batch in engine_outputs.values() for row in batch.outputs),
++            **self._pool(scheduler),
++        })
++
++    def close(self) -> None:
++        if self.fd is not None:
++            os.close(self.fd)
++            self.fd = None
+diff -ruN a/vllm/v1/core/k5_task_protocol.py b/vllm/v1/core/k5_task_protocol.py
+--- a/vllm/v1/core/k5_task_protocol.py	1970-01-01 05:30:00
++++ b/vllm/v1/core/k5_task_protocol.py	2026-10-31 11:16:07
+@@ -0,0 +1,28 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Task identity shared by the controller, frontend and engine core."""
++
++import re
++from uuid import UUID
++
++_TASK_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
++
++
++class K5TaskError(ValueError):
++    """Reject one task request without terminating the engine process."""
++
++
++def validate_task_id(task_id: str, namespace: str | None = None) -> str:
++    """Validate a canonical UUID namespace followed by a local task key."""
++    if not isinstance(task_id, str):
++        raise K5TaskError("k5_task_id must be a string")
++    owner, separator, key = task_id.partition(":")
++    try:
++        parsed = UUID(owner)
++    except (ValueError, AttributeError) as error:
++        raise K5TaskError("k5_task_id requires a canonical UUID namespace") from error
++    if str(parsed) != owner or not separator or not _TASK_KEY.fullmatch(key):
++        raise K5TaskError("k5_task_id must be '<canonical UUID>:<task key>'")
++    if namespace is not None and namespace != owner:
++        raise K5TaskError("Task namespace does not match k5_task_id")
++    return task_id
+diff -ruN a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
+--- a/vllm/v1/core/kv_cache_coordinator.py	2026-10-30 14:07:36
++++ b/vllm/v1/core/kv_cache_coordinator.py	2026-10-31 11:16:07
+@@ -1,11 +1,13 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ from abc import ABC, abstractmethod
+ from collections.abc import Sequence
+ from typing import NamedTuple
+ 
+ from vllm.utils.math_utils import cdiv, round_down
+ from vllm.v1.core.block_pool import BlockPool
++from vllm.v1.core.k5_checkpoint_lifecycle import CompleteCheckpointLifecycle
+ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+ from vllm.v1.core.kv_cache_utils import (
+     BlockHash,
+@@ -186,6 +188,14 @@
+         _validate_prefix_cache_retention_interval(
+             self.retention_interval, self.scheduler_block_size, kv_cache_config
+         )
++        self.k5_lifecycle: CompleteCheckpointLifecycle | None = None
++        if (
++            os.getenv("VLLM_K5_CHECKPOINTS", "0") == "1"
++            and enable_caching
++            and any(isinstance(m, MambaManager) for m in self.single_type_managers)
++        ):
++            self.k5_lifecycle = CompleteCheckpointLifecycle(self)
++            self.block_pool.k5_lifecycle = self.k5_lifecycle
+ 
+     def get_num_blocks_to_allocate(
+         self,
+@@ -404,8 +414,11 @@
+             request_id: The request ID.
+ 
+         """
+-        for manager in self.single_type_managers:
+-            manager.free(request_id)
++        if self.k5_lifecycle is not None:
++            self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
++        else:
++            for manager in self.single_type_managers:
++                manager.free(request_id)
+ 
+     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+         """Pop the request's bookkeeping from all single-type managers and
+@@ -422,7 +435,15 @@
+ 
+         """
+         blocks: list[KVCacheBlock] = []
+-        for manager in self.single_type_managers:
++        managers = self.single_type_managers
++        if self.k5_lifecycle is not None:
++            # The caller reverses this allocation-order list. Attention goes
++            # back first; the complete recurrent lease is released last.
++            blocks.extend(self.k5_lifecycle.pop_request_references(request_id))
++            managers = tuple(sorted(
++                managers, key=lambda m: not isinstance(m, MambaManager)
++            ))
++        for manager in managers:
+             blocks.extend(manager.pop_blocks_for_free(request_id))
+         return blocks
+ 
+@@ -444,6 +465,8 @@
+                 manager types ignore it.
+ 
+         """
++        if self.k5_lifecycle is not None:
++            self.k5_lifecycle.capture_committed(request_id, processed_computed_tokens)
+         for manager in self.single_type_managers:
+             manager.remove_skipped_blocks(
+                 request_id, processed_computed_tokens, num_prompt_tokens
+diff -ruN a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+--- a/vllm/v1/core/kv_cache_manager.py	2026-10-30 14:07:36
++++ b/vllm/v1/core/kv_cache_manager.py	2026-10-31 11:16:07
+@@ -13,6 +13,7 @@
+     HybridKVCacheCoordinator,
+     get_kv_cache_coordinator,
+ )
++from vllm.v1.core.k5_checkpoint_lifecycle import OutputEndCheckpoint
+ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+ from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy
+ from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+@@ -53,8 +54,16 @@
+       (a precomputed KVCacheBlocks is in KVCacheManager to avoid GC overhead)
+     """
+ 
++    # Present only on task-scoped exact-state lookup results. These are
++    # indivisible recurrent snapshots, not a prefix that may be shortened.
++    exact_state_boundary: int | None = None
++    exact_state_request_id: str | None = None
++    exact_state_snapshot: OutputEndCheckpoint | None = None
++
+     def __add__(self, other: "KVCacheBlocks") -> "KVCacheBlocks":
+-        """Adds two KVCacheBlocks instances."""
++        """Adds two ordinary allocation views, never exact-state lookups."""
++        if self.exact_state_boundary is not None or other.exact_state_boundary is not None:
++            raise ValueError("Adopt an exact-state lookup before combining block views")
+         return KVCacheBlocks(
+             tuple(
+                 list(itertools.chain(blk1, blk2))
+@@ -233,6 +242,39 @@
+         """
+         return self.block_pool.get_usage()
+ 
++    def fn_register_task(self, request: Request) -> None:
++        lifecycle = self.coordinator.k5_lifecycle
++        if lifecycle is not None:
++            lifecycle.register_request(request)
++
++    def fn_task_terminal(self, task_id: str, purge: bool = False) -> dict:
++        lifecycle = self.coordinator.k5_lifecycle
++        if lifecycle is None:
++            return {"enabled": False, "task_id": task_id}
++        return lifecycle.task_terminal(task_id, purge)
++
++    def fn_task_stats(self, task_id: str) -> dict:
++        lifecycle = self.coordinator.k5_lifecycle
++        if lifecycle is None:
++            return {"enabled": False, "task_id": task_id}
++        lifecycle.sweep_terminal_tasks()
++        return lifecycle.task_stats(task_id)
++
++    def fn_sweep_terminal_tasks(self) -> None:
++        lifecycle = self.coordinator.k5_lifecycle
++        if lifecycle is not None:
++            lifecycle.sweep_terminal_tasks()
++
++    def fn_complete_deferred_free(self, blocks: list[KVCacheBlock]) -> None:
++        lifecycle = self.coordinator.k5_lifecycle
++        if lifecycle is not None:
++            lifecycle.complete_deferred_free(blocks)
++
++    def fn_track_deferred_cow(self, blocks: list[KVCacheBlock]) -> None:
++        lifecycle = self.coordinator.k5_lifecycle
++        if lifecycle is not None:
++            lifecycle.track_deferred_cow(blocks)
++
+     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
+         """Get (and reset) the prefix cache stats.
+ 
+@@ -261,9 +303,13 @@
+             preempted=request.num_preemptions > 0,
+         )
+ 
+-    def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int, int]:
++    def get_computed_blocks(
++        self, request: Request, *, allow_output_end: bool = True
++    ) -> tuple[KVCacheBlocks, int, int]:
+         """Get the computed (cached) blocks for the request.
+-        Note that the computed blocks must be full.
++        Native prefix blocks may have a CoW tail. A task-scoped output-end
++        lease additionally carries a private circular-state snapshot; callers
++        using KV connectors must set allow_output_end=False.
+ 
+         Args:
+             request: The request to get the computed blocks.
+@@ -288,10 +334,8 @@
+ 
+         # NOTE: When all tokens hit the cache, we must recompute the last token
+         # to obtain logits. Thus, set max_cache_hit_length to prompt_length - 1.
+-        # This can trigger recomputation of an entire block, rather than just
+-        # the single last token, because allocate_slots() requires
+-        # num_computed_tokens to be block-size aligned. Removing this limitation
+-        # could slightly improve performance in the future.
++        # A retained exact endpoint is usable only if it leaves that final
++        # token to run. Never shorten a recurrent state to fit this limit.
+         max_cache_hit_length = request.num_tokens - 1
+         computed_blocks, num_new_computed_tokens, num_uncached = (
+             self.coordinator.find_longest_cache_hit(
+@@ -299,11 +343,27 @@
+             )
+         )
+ 
++        endpoint_hit = False
++        endpoint_snapshot = None
++        lifecycle = self.coordinator.k5_lifecycle
++        if allow_output_end and lifecycle is not None:
++            endpoint = lifecycle.lookup_output_end(
++                request, max_cache_hit_length, num_new_computed_tokens
++            )
++            if endpoint is not None:
++                native_longest = num_new_computed_tokens + num_uncached
++                computed_blocks, num_new_computed_tokens, endpoint_snapshot = endpoint
++                num_uncached = max(0, native_longest - num_new_computed_tokens)
++                endpoint_hit = True
++
++        # Exact endpoints intentionally have no native-grid BlockStored key.
++        # Do not emit a false full-block cache event for their private tails.
+         # When kv_cache_report_mode is "full", emit BlockStored events
+         # for the reused prefix cache blocks so that external consumers
+         # (e.g. gateway) can learn about them.
+         if (
+             num_new_computed_tokens > 0
++            and not endpoint_hit
+             and self.enable_kv_cache_events
+             and getattr(request, "kv_cache_report_mode", "incremental") == "full"
+         ):
+@@ -318,6 +378,10 @@
+         )
+ 
+         blocks = self.create_kv_cache_blocks(computed_blocks)
++        if endpoint_hit:
++            blocks.exact_state_boundary = num_new_computed_tokens
++            blocks.exact_state_request_id = request.request_id
++            blocks.exact_state_snapshot = endpoint_snapshot
+         return blocks, num_new_computed_tokens, shared_prefix_boundary
+ 
+     def get_computed_blocks_for_connector(
+@@ -348,7 +412,7 @@
+             and isinstance(coordinator, HybridKVCacheCoordinator)
+             and coordinator.full_attention_group_id is not None
+         ):
+-            return *self.get_computed_blocks(request), False
++            return *self.get_computed_blocks(request, allow_output_end=False), False
+ 
+         if not self.prefix_cache_lookup_enabled(request):
+             return self.empty_kv_cache_blocks, 0, 0, False
+@@ -361,7 +425,7 @@
+             # A lagging group hit deeper than full attention means its
+             # full-attention blocks were evicted; use the reconciled boundary
+             # that every group agrees on.
+-            return *self.get_computed_blocks(request), False
++            return *self.get_computed_blocks(request, allow_output_end=False), False
+ 
+         num_local = per_group_hits[fa_group_id]
+         blocks = self.create_kv_cache_blocks(computed)
+@@ -481,6 +545,25 @@
+                 "computed tokens to adopt"
+             )
+ 
++        if new_computed_blocks is not None and new_computed_blocks.exact_state_boundary is not None:
++            boundary = new_computed_blocks.exact_state_boundary
++            if (
++                request.num_computed_tokens != 0
++                or new_computed_blocks.exact_state_request_id != request.request_id
++                or num_new_computed_tokens != boundary
++                or num_external_computed_tokens != 0
++                or delay_cache_blocks
++                or boundary >= min(request.num_tokens, self.max_model_len)
++            ):
++                raise ValueError("An exact recurrent checkpoint cannot be relabelled or combined with an external hit")
++            lifecycle = self.coordinator.k5_lifecycle
++            if lifecycle is None or not lifecycle.valid_output_end_adoption(
++                request, boundary, new_computed_blocks.blocks,
++                new_computed_blocks.exact_state_snapshot,
++            ):
++                raise ValueError("Exact-state lookup evidence is stale or changed")
++        self.fn_register_task(request)
++        lifecycle = self.coordinator.k5_lifecycle
+         if new_computed_blocks is not None:
+             new_computed_block_list = new_computed_blocks.blocks
+             if self.retained_hit_group_ids:
+@@ -523,18 +606,23 @@
+             # First check and fail if the full request sequence won't fit.
+             full_num_tokens = min(request.num_tokens, self.max_model_len)
+ 
+-            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+-                request_id=request.request_id,
+-                num_tokens=full_num_tokens,
+-                new_computed_blocks=new_computed_block_list,
+-                num_encoder_tokens=num_encoder_tokens,
+-                total_computed_tokens=total_computed_tokens,
+-                num_local_computed_tokens=num_local_computed_tokens,
+-                num_tokens_main_model=full_num_tokens,
+-                apply_admission_cap=True,
+-                prefill_end=prefill_end,
+-            )
+-            required_blocks = num_blocks_to_allocate + watermark_blocks
++            while True:
++                num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
++                    request_id=request.request_id,
++                    num_tokens=full_num_tokens,
++                    new_computed_blocks=new_computed_block_list,
++                    num_encoder_tokens=num_encoder_tokens,
++                    total_computed_tokens=total_computed_tokens,
++                    num_local_computed_tokens=num_local_computed_tokens,
++                    num_tokens_main_model=full_num_tokens,
++                    apply_admission_cap=True,
++                    prefill_end=prefill_end,
++                )
++                required_blocks = num_blocks_to_allocate + watermark_blocks
++                if lifecycle is None or not lifecycle.reclaim_one_for_admission(
++                    required_blocks
++                ):
++                    break
+             if required_blocks > self.block_pool.get_num_free_blocks():
+                 return None
+ 
+@@ -558,17 +646,23 @@
+             num_prompt_tokens=request.num_prompt_tokens,
+         )
+ 
+-        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+-            request_id=request.request_id,
+-            num_tokens=num_tokens_need_slot,
+-            new_computed_blocks=new_computed_block_list,
+-            num_encoder_tokens=num_encoder_tokens,
+-            total_computed_tokens=num_local_computed_tokens
+-            + num_external_computed_tokens,
+-            num_local_computed_tokens=num_local_computed_tokens,
+-            num_tokens_main_model=num_tokens_main_model,
+-            prefill_end=prefill_end,
+-        )
++        while True:
++            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
++                request_id=request.request_id,
++                num_tokens=num_tokens_need_slot,
++                new_computed_blocks=new_computed_block_list,
++                num_encoder_tokens=num_encoder_tokens,
++                total_computed_tokens=num_local_computed_tokens
++                + num_external_computed_tokens,
++                num_local_computed_tokens=num_local_computed_tokens,
++                num_tokens_main_model=num_tokens_main_model,
++                prefill_end=prefill_end,
++            )
++            required_blocks = num_blocks_to_allocate + watermark_blocks
++            if lifecycle is None or not lifecycle.reclaim_one_for_admission(
++                required_blocks + reserved_blocks
++            ):
++                break
+ 
+         # Keep `reserved_blocks` free for other in-flight sequences, and an
+         # additional watermark of headroom for waiting/preempted admissions.
+@@ -592,6 +686,14 @@
+                 skip_zeroing_group_ids=skip_zeroing_group_ids,
+             )
+ 
++        if lifecycle is not None and num_new_computed_tokens:
++            # Every native group has acquired its local hit references first.
++            # External asynchronous loads are not counted as committed here.
++            lifecycle.capture_committed(
++                request.request_id,
++                max(0, num_local_computed_tokens - request.num_in_flight_tokens),
++            )
++
+         new_blocks = self.coordinator.allocate_new_blocks(
+             request.request_id,
+             num_tokens_need_slot,
+@@ -626,7 +728,10 @@
+             request: The request to free the blocks.
+ 
+         """
++        if self.coordinator.k5_lifecycle is not None:
++            self.coordinator.k5_lifecycle.before_request_free(request)
+         self.coordinator.free(request.request_id)
++        self.fn_sweep_terminal_tasks()
+ 
+     def remove_skipped_blocks(
+         self,
+@@ -660,7 +765,12 @@
+             The request's blocks in allocation order.
+ 
+         """
+-        return self.coordinator.pop_blocks_for_free(request.request_id)
++        if self.coordinator.k5_lifecycle is not None:
++            self.coordinator.k5_lifecycle.before_request_free(request, deferred=True)
++        blocks = self.coordinator.pop_blocks_for_free(request.request_id)
++        if self.coordinator.k5_lifecycle is not None:
++            self.coordinator.k5_lifecycle.track_deferred_free(request, blocks)
++        return blocks
+ 
+     def evict_blocks(self, block_ids: set[int]) -> None:
+         """Evict blocks from the prefix cache by their block IDs.
+@@ -681,6 +791,8 @@
+             False otherwise.
+ 
+         """
++        if self.coordinator.k5_lifecycle is not None:
++            self.coordinator.k5_lifecycle.close()
+         if not self.coordinator.reset_prefix_cache():
+             return False
+         if self.log_stats:
+@@ -806,6 +918,10 @@
+         Mamba group ends before this endpoint. Other groups must cover it.
+         Pure slicing: refcounts are untouched and ``blocks`` is not mutated.
+         """
++        if blocks.exact_state_boundary is not None:
++            if num_computed_tokens != blocks.exact_state_boundary:
++                raise ValueError("An exact recurrent checkpoint cannot be truncated or relabelled")
++            return blocks
+         truncated: list[list[KVCacheBlock]] = []
+         for group_blocks, manager, group in zip(
+             blocks.blocks,
+diff -ruN a/vllm/v1/core/sched/interface.py b/vllm/v1/core/sched/interface.py
+--- a/vllm/v1/core/sched/interface.py	2026-10-30 14:07:36
++++ b/vllm/v1/core/sched/interface.py	2026-10-31 11:16:07
+@@ -238,6 +238,12 @@
+         """
+         raise NotImplementedError
+ 
++    def fn_task_terminal(self, task_id: str, purge: bool = False) -> dict:
++        raise NotImplementedError
++
++    def fn_task_stats(self, task_id: str) -> dict:
++        raise NotImplementedError
++
+     @abstractmethod
+     def get_request_counts(self) -> tuple[int, int]:
+         """Returns (num_running_reqs, num_waiting_reqs)."""
+diff -ruN a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+--- a/vllm/v1/core/sched/scheduler.py	2026-10-30 14:07:36
++++ b/vllm/v1/core/sched/scheduler.py	2026-10-31 11:16:07
+@@ -32,14 +32,15 @@
+ from vllm.multimodal.encoder_budget import MultiModalBudget
+ from vllm.multimodal.utils import get_mm_features_in_window
+ from vllm.utils.math_utils import cdiv
++from vllm.v1.core import fn_blocklog
+ from vllm.v1.core.encoder_cache_manager import (
+     EncoderCacheManager,
+     EncoderDecoderCacheManager,
+ )
++from vllm.v1.core.k5_step_ledger import K5StepLedger
+ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+ from vllm.v1.core.kv_cache_utils import KVCacheBlock
+-from vllm.v1.core import fn_blocklog
+ from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+ from vllm.v1.core.sched.output import (
+     CachedRequestData,
+@@ -346,6 +347,7 @@
+                 self.cache_config.enable_mamba_shared_prefix_checkpoint
+             ),
+         )
++        self._fn_step_ledger = K5StepLedger.from_env()
+         # Mamba managers already account for their speculative state blocks.
+         num_spec_decode_tokens = (
+             1 + self.num_spec_tokens + self.num_lookahead_tokens
+@@ -565,7 +567,9 @@
+             return self.kv_cache_manager.get_computed_blocks_for_connector(request)
+ 
+         blocks, num_local, shared_prefix_boundary = (
+-            self.kv_cache_manager.get_computed_blocks(request)
++            self.kv_cache_manager.get_computed_blocks(
++                request, allow_output_end=connector is None
++            )
+         )
+         return blocks, num_local, shared_prefix_boundary, False
+ 
+@@ -1062,7 +1066,9 @@
+                                 new_computed_blocks,
+                                 num_new_local_computed_tokens,
+                                 request.shared_prefix_boundary,
+-                            ) = self.kv_cache_manager.get_computed_blocks(request)
++                            ) = self.kv_cache_manager.get_computed_blocks(
++                                request, allow_output_end=False
++                            )
+ 
+                         connector_prefix_cache_queries = (
+                             request.num_tokens - num_new_local_computed_tokens
+@@ -1579,6 +1585,8 @@
+         if self.defer_block_free and total_num_scheduled_tokens > 0:
+             self.sched_step_seq += 1
+ 
++        if self._fn_step_ledger is not None:
++            self._fn_step_ledger.scheduled(self, scheduler_output)
+         with record_function_or_nullcontext("schedule: update_after_schedule"):
+             self._update_after_schedule(scheduler_output)
+         fn_blocklog.maybe_log(self)
+@@ -2450,6 +2458,8 @@
+                 engine_core_outputs[0] = eco = EngineCoreOutputs()
+             eco.scheduler_stats = stats
+ 
++        if self._fn_step_ledger is not None:
++            self._fn_step_ledger.completed(self, scheduler_output, engine_core_outputs)
+         return engine_core_outputs
+ 
+     def _ec_transfer_pending(self, request: Request, num_computed_tokens: int) -> bool:
+@@ -2643,6 +2653,8 @@
+         return self.kv_cache_manager.usage
+ 
+     def add_request(self, request: Request) -> None:
++        # Validate/associate task identity before mutating a waiting queue.
++        self.kv_cache_manager.fn_register_task(request)
+         existing = self.requests.get(request.request_id)
+         if existing is not None:
+             update = StreamingUpdate.from_request(request)
+@@ -2796,8 +2808,14 @@
+         """Free the request's KV blocks, deferring the return to the block
+         pool when an in-flight GPU step may still write them.
+         """
++        ledger = getattr(self, "_fn_step_ledger", None)
++        if ledger is not None:
++            ledger.request_released(request)
+         if self._request_blocks_can_be_freed(request):
+             self.kv_cache_manager.free(request)
++            sweep = getattr(self.kv_cache_manager, "fn_sweep_terminal_tasks", None)
++            if sweep is not None:
++                sweep()
+             return
+         blocks = self.kv_cache_manager.pop_blocks_for_free(request)
+         if blocks:
+@@ -2812,7 +2830,12 @@
+         if not self.defer_block_free or fence_seq <= self.processed_step_seq:
+             self.kv_cache_manager.block_pool.free_blocks(blocks)
+             return
+-        self.deferred_frees.append((fence_seq, blocks[::-1]))
++        deferred_blocks = blocks[::-1]
++        # Lifecycle hooks are optional on custom managers.
++        track = getattr(self.kv_cache_manager, "fn_track_deferred_cow", None)
++        if track is not None:
++            track(deferred_blocks)
++        self.deferred_frees.append((fence_seq, deferred_blocks))
+ 
+     def _drain_deferred_frees(self):
+         """Return deferred blocks whose fence step has completed.
+@@ -2828,7 +2851,20 @@
+             _, blocks = self.deferred_frees.popleft()
+             # Free in reverse order so that the tail blocks are evicted first.
+             self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
++            complete = getattr(self.kv_cache_manager, "fn_complete_deferred_free", None)
++            if complete is not None:
++                complete(blocks)
++        sweep = getattr(self.kv_cache_manager, "fn_sweep_terminal_tasks", None)
++        if sweep is not None:
++            sweep()
+ 
++    def fn_task_terminal(self, task_id: str, purge: bool = False) -> dict:
++        return self.kv_cache_manager.fn_task_terminal(task_id, purge)
++
++    def fn_task_stats(self, task_id: str) -> dict:
++        self.kv_cache_manager.fn_sweep_terminal_tasks()
++        return self.kv_cache_manager.fn_task_stats(task_id)
++
+     def get_num_unfinished_requests(self) -> int:
+         if self._pause_state == PauseState.PAUSED_ALL:
+             return 0
+@@ -3008,6 +3044,8 @@
+ 
+     def shutdown(self) -> None:
+         logger.debug_once("[shutdown] Scheduler: start")
++        if self._fn_step_ledger is not None:
++            self._fn_step_ledger.close()
+         if self.kv_event_publisher:
+             self.kv_event_publisher.shutdown()
+         if self.connector is not None:
+diff -ruN a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+--- a/vllm/v1/core/single_type_kv_cache_manager.py	2026-10-30 14:07:36
++++ b/vllm/v1/core/single_type_kv_cache_manager.py	2026-10-31 11:16:07
+@@ -1184,6 +1184,12 @@
+         self, request_id: str, record_for_zeroing: bool = True
+     ) -> list[KVCacheBlock]:
+         req_blocks = self.req_to_blocks[request_id]
++        partial = self._partial_hit_reqs.pop(request_id, None)
++        if partial is not None:
++            _, source = partial
++            destination = self.block_pool.get_new_blocks(1)[0]
++            self._apply_cow(request_id, 0, source, destination)
++            return [destination]
+         if req_blocks:
+             return []
+         new_blocks = self.block_pool.get_new_blocks(1)
+@@ -1203,7 +1209,13 @@
+         apply_admission_cap: bool = False,
+         prefill_end: int = 0,
+     ) -> int:
+-        return 0 if self.req_to_blocks.get(request_id) else 1
++        # Exact output-end hits carry one frozen ring block. Its consumer
++        # always needs a private copy, even on a ring-aligned endpoint.
++        return (
++            int(not self.req_to_blocks.get(request_id)
++                or request_id in self._partial_hit_reqs)
++            + self._get_num_evictable_blocks(new_computed_blocks)
++        )
+ 
+     def allocate_new_blocks(
+         self, request_id: str, num_tokens: int, num_tokens_main_model: int
+@@ -1251,8 +1263,22 @@
+         num_local_computed_tokens: int,
+         num_external_computed_tokens: int,
+     ) -> None:
+-        return
++        if not new_computed_blocks:
++            return
++        lifecycle = self.block_pool.k5_lifecycle
++        if (
++            lifecycle is None or not lifecycle.policy.output_end
++            or len(new_computed_blocks) != 1 or num_external_computed_tokens
++        ):
++            raise ValueError("Circular state hits require a local K5 output-end lease")
++        assert not self.req_to_blocks[request_id]
++        source = new_computed_blocks[0]
++        assert not source.is_null
++        self.block_pool.touch([source])
++        self.req_to_blocks[request_id].append(source)
++        self._partial_hit_reqs[request_id] = (0, source)
+ 
++
+     def remove_skipped_blocks(
+         self,
+         request_id: str,
+@@ -1880,7 +1906,17 @@
+                         # instead; the queued copy fills it before forward
+                         # overwrites source_block.
+                         assert req_blocks[block_idx] is source_block
++                        prior_decode = self._fn_decode_ckpt.get(request_id)
+                         self.block_pool.move_block_hashes(source_block, cow_block)
++                        if (
++                            prior_decode is not None
++                            and prior_decode[0] is source_block
++                            and prior_decode[1] is not None
++                            and cow_block.block_hash == prior_decode[1]
++                        ):
++                            self._fn_decode_ckpt[request_id] = (
++                                cow_block, prior_decode[1]
++                            )
+                         self._pending_cow_copies.append((source_block, cow_block))
+                         source_block.ref_cnt += 1
+                         producer_tail = self._producer_partial_tail_reqs.pop(
+@@ -2052,7 +2088,15 @@
+             # Only if it still carries the hash we gave it: a freed block may
+             # already belong to another request.
+             if prev[0].block_hash is not None and prev[0].block_hash == prev[1]:
+-                self.block_pool._maybe_evict_cached_block(prev[0])
++                lifecycle = self.block_pool.k5_lifecycle
++                # Registration of blk's hash precedes the GPU forward. Keep a
++                # leased committed state until the lifecycle has acquired a
++                # complete committed replacement (or revokes the old lease).
++                deferred = lifecycle is not None and (
++                    lifecycle.defer_decode_hash_retirement(prev[0], prev[1])
++                )
++                if not deferred:
++                    self.block_pool._maybe_evict_cached_block(prev[0])
+         self._fn_decode_ckpt[request.request_id] = (blk, blk.block_hash)
+ 
+     def new_step_starts(self) -> None:
+diff -ruN a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
+--- a/vllm/v1/engine/async_llm.py	2026-10-30 14:07:36
++++ b/vllm/v1/engine/async_llm.py	2026-10-31 11:16:07
+@@ -1151,6 +1151,14 @@
+     async def reset_encoder_cache(self) -> None:
+         await self.engine_core.reset_encoder_cache_async()
+ 
++    async def fn_task_terminal(
++        self, task_id: str, purge: bool = False
++    ) -> list[dict]:
++        return await self.engine_core.fn_task_terminal_async(task_id, purge)
++
++    async def fn_task_stats(self, task_id: str) -> list[dict]:
++        return await self.engine_core.fn_task_stats_async(task_id)
++
+     async def sleep(self, level: int = 1, mode: PauseMode = "abort") -> None:
+         if level >= 1:
+             await self.renderer.clear_mm_cache_async()
+diff -ruN a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+--- a/vllm/v1/engine/core.py	2026-10-30 14:07:36
++++ b/vllm/v1/engine/core.py	2026-10-31 11:16:07
+@@ -574,6 +574,13 @@
+         # (i.e. client-aborted vs stop criteria met).
+         self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
+ 
++    def fn_task_terminal(self, task_id: str, purge: bool = False) -> dict:
++        """Close one task on the scheduler thread, after prior utility messages."""
++        return self.scheduler.fn_task_terminal(task_id, purge)
++
++    def fn_task_stats(self, task_id: str) -> dict:
++        return self.scheduler.fn_task_stats(task_id)
++
+     @contextmanager
+     def log_error_detail(self, scheduler_output: SchedulerOutput):
+         """Execute the model and log detailed info on failure."""
+@@ -1697,7 +1704,16 @@
+             req, request_wave = request
+             if self._reject_add_in_shutdown(req):
+                 return
+-            self.add_request(req, request_wave)
++            from vllm.v1.core.k5_task_protocol import K5TaskError
++
++            try:
++                self.add_request(req, request_wave)
++            except K5TaskError:
++                # A late turn for a closed task is a request error, not an
++                # engine failure. Registration has not mutated the queues.
++                self._send_error_outputs_to_client(
++                    [req.request_id], req.client_index
++                )
+         elif request_type == EngineCoreRequestType.ABORT:
+             self.abort_requests(request)
+         elif request_type == EngineCoreRequestType.UTILITY:
+diff -ruN a/vllm/v1/engine/core_client.py b/vllm/v1/engine/core_client.py
+--- a/vllm/v1/engine/core_client.py	2026-10-30 14:07:36
++++ b/vllm/v1/engine/core_client.py	2026-10-31 11:16:07
+@@ -201,6 +201,12 @@
+     def reset_encoder_cache(self) -> None:
+         raise NotImplementedError
+ 
++    def fn_task_terminal(self, task_id: str, purge: bool = False) -> list[dict]:
++        raise NotImplementedError
++
++    def fn_task_stats(self, task_id: str) -> list[dict]:
++        raise NotImplementedError
++
+     def sleep(self, level: int = 1, mode: PauseMode = "abort") -> None:
+         raise NotImplementedError
+ 
+@@ -300,6 +306,14 @@
+     async def reset_encoder_cache_async(self) -> None:
+         raise NotImplementedError
+ 
++    async def fn_task_terminal_async(
++        self, task_id: str, purge: bool = False
++    ) -> list[dict]:
++        raise NotImplementedError
++
++    async def fn_task_stats_async(self, task_id: str) -> list[dict]:
++        raise NotImplementedError
++
+     async def sleep_async(self, level: int = 1, mode: PauseMode = "abort") -> None:
+         raise NotImplementedError
+ 
+@@ -429,6 +443,12 @@
+     def reset_encoder_cache(self) -> None:
+         self.engine_core.reset_encoder_cache()
+ 
++    def fn_task_terminal(self, task_id: str, purge: bool = False) -> list[dict]:
++        return [self.engine_core.fn_task_terminal(task_id, purge)]
++
++    def fn_task_stats(self, task_id: str) -> list[dict]:
++        return [self.engine_core.fn_task_stats(task_id)]
++
+     def sleep(self, level: int = 1, mode: PauseMode = "abort") -> None:
+         if mode == "wait":
+             raise ValueError("'wait' pause mode is not supported in inproc-engine mode")
+@@ -1055,6 +1075,12 @@
+     def reset_encoder_cache(self) -> None:
+         self.call_utility("reset_encoder_cache")
+ 
++    def fn_task_terminal(self, task_id: str, purge: bool = False) -> list[dict]:
++        return [self.call_utility("fn_task_terminal", task_id, purge)]
++
++    def fn_task_stats(self, task_id: str) -> list[dict]:
++        return [self.call_utility("fn_task_stats", task_id)]
++
+     def add_lora(self, lora_request: LoRARequest) -> bool:
+         return self.call_utility("add_lora", lora_request)
+ 
+@@ -1342,6 +1368,14 @@
+ 
+     async def reset_encoder_cache_async(self) -> None:
+         await self.call_utility_async("reset_encoder_cache")
++
++    async def fn_task_terminal_async(
++        self, task_id: str, purge: bool = False
++    ) -> list[dict]:
++        return await self.call_utility_all_async("fn_task_terminal", task_id, purge)
++
++    async def fn_task_stats_async(self, task_id: str) -> list[dict]:
++        return await self.call_utility_all_async("fn_task_stats", task_id)
+ 
+     async def sleep_async(self, level: int = 1, mode: PauseMode = "abort") -> None:
+         await self.call_utility_async("sleep", level, mode)
+diff -ruN a/vllm/v1/sample/k5_logit_capture.py b/vllm/v1/sample/k5_logit_capture.py
+--- a/vllm/v1/sample/k5_logit_capture.py	1970-01-01 05:30:00
++++ b/vllm/v1/sample/k5_logit_capture.py	2026-10-31 11:16:07
+@@ -0,0 +1,259 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Opt-in, bounded observations of the existing V2 native sampler input.
++
++No sampler implementation, RNG draws, asynchronous queues, or background threads.
++The operator must initialize AND arm a private directory after engine warmup.
++Synchronous selected-batch copies are diagnostic overhead, never a benchmark.
++"""
++from __future__ import annotations
++
++import fcntl
++import json
++import logging
++import os
++from pathlib import Path
++import stat
++import threading
++import time
++from typing import Any
++
++import numpy as np
++import torch
++
++LOGGER = logging.getLogger(__name__)
++SCHEMA = "k5_real_logits_v1"
++DEFAULT_CONFIG = {
++    "max_bytes": 64 * 1024 * 1024,
++    "max_batches": 8,
++    "max_rows": 128,
++    "max_seconds": 120,
++    "every": 64,
++    "min_batch": 16,
++    "max_batch": 64,
++}
++BOUNDS = {
++    "max_bytes": (1024, 1024**3), "max_batches": (1, 64),
++    "max_rows": (1, 4096), "max_seconds": (1, 3600),
++    "every": (1, 1_000_000), "min_batch": (1, 64), "max_batch": (1, 64),
++}
++HEADER_ALLOWANCE = 16 * 1024
++
++
++def validate_config(config: dict[str, Any]) -> dict[str, int]:
++    if set(config) != set(DEFAULT_CONFIG):
++        raise ValueError("Capture configuration keys do not match the schema")
++    for key, (low, high) in BOUNDS.items():
++        value = config[key]
++        if type(value) is not int or not low <= value <= high:
++            raise ValueError("Invalid capture limit: " + key)
++    if config["min_batch"] > config["max_batch"]:
++        raise ValueError("min_batch exceeds max_batch")
++    return dict(config)
++
++
++def _private_directory(root: Path) -> None:
++    info = root.lstat()
++    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
++        raise ValueError("Capture directory must be owned by this user and not a symlink")
++    if stat.S_IMODE(info.st_mode) & 0o077:
++        raise ValueError("Capture directory must not grant group/other permissions")
++
++
++def _open_private(path: Path, flags: int):
++    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
++    info = os.fstat(fd)
++    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
++        os.close(fd)
++        raise ValueError("Capture files must be private regular files owned by this user")
++    return fd
++
++
++def _read_json(path: Path) -> dict:
++    with os.fdopen(_open_private(path, os.O_RDONLY), "r") as stream:
++        text = stream.read(16385)
++    if len(text) > 16384:
++        raise ValueError("Oversized capture control file")
++    value = json.loads(text)
++    if not isinstance(value, dict):
++        raise ValueError("Capture control file must be an object")
++    return value
++
++
++def _write_json(path: Path, value: dict) -> None:
++    """Exclusive creation: never overwrite an operator file or follow a link."""
++    with os.fdopen(_open_private(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "w") as f:
++        json.dump(value, f, sort_keys=True)
++        f.write("\n")
++
++
++def initialize(root: Path, config: dict | None = None) -> None:
++    config = validate_config(DEFAULT_CONFIG if config is None else config)
++    root.mkdir(mode=0o700, parents=False, exist_ok=False)
++    _private_directory(root)
++    _write_json(root / "config.json", config)
++    _write_json(root / "budget.json", {"batches": 0, "rows": 0, "bytes_reserved": 0})
++    os.close(_open_private(root / "capture.lock", os.O_WRONLY | os.O_CREAT | os.O_EXCL))
++
++
++def arm(root: Path) -> None:
++    _private_directory(root)
++    validate_config(_read_json(root / "config.json"))
++    # One-shot session. Restarting the clock requires a new private directory.
++    _write_json(root / "ARM.json", {"armed_at": time.time()})
++
++
++class CaptureSession:
++    def __init__(self, root: Path, *, _allow_cpu_fixture: bool = False):
++        self.root = root
++        _private_directory(root)
++        self.config = validate_config(_read_json(root / "config.json"))
++        self.allow_cpu_fixture = _allow_cpu_fixture
++        self.seen = 0
++        self.stopped = False
++        self.last_status = "NOT_ARMED"
++        self.thread_lock = threading.Lock()
++
++    def capture(self, logits: torch.Tensor, k: torch.Tensor | None,
++                p: torch.Tensor | None, mapping: torch.Tensor,
++                temperature: torch.Tensor, seeds: torch.Tensor,
++                positions: torch.Tensor, *, use_fp64: bool = False) -> bool:
++        if self.stopped or p is None:
++            return False
++        if logits.device.type != "cuda" and not self.allow_cpu_fixture:
++            self.last_status = "SKIP_NOT_CUDA"
++            return False
++        if logits.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
++            self.last_status = "SKIP_GRAPH_CAPTURE"
++            return False
++        if logits.ndim != 2 or logits.dtype != torch.float32:
++            self.last_status = "SKIP_UNSUPPORTED_SHAPE_DTYPE"
++            return False
++        batch, vocab = logits.shape
++        if (p.shape != (batch,) or p.dtype != torch.float32
++                or (k is not None and (k.shape != (batch,) or k.dtype != torch.int32))
++                or mapping.shape != (batch,) or mapping.dtype not in (torch.int32, torch.int64)
++                or positions.shape != (batch,) or positions.dtype != torch.int64
++                or temperature.ndim != 1 or temperature.dtype != torch.float32
++                or seeds.ndim != 1 or seeds.dtype != torch.int64):
++            self.last_status = "SKIP_UNSUPPORTED_PARAMETERS"
++            return False
++        cfg = self.config
++        if not cfg["min_batch"] <= batch <= cfg["max_batch"] or not 1 <= vocab <= 1_048_576:
++            return False
++        try:
++            armed = _read_json(self.root / "ARM.json")["armed_at"]
++        except FileNotFoundError:
++            self.last_status = "NOT_ARMED"
++            return False
++        elapsed = time.time() - float(armed)
++        if not np.isfinite(elapsed) or elapsed < 0 or elapsed > cfg["max_seconds"]:
++            self.last_status = "EXPIRED"
++            self.stopped = True
++            return False
++        self.seen += 1
++        if (self.seen - 1) % cfg["every"]:
++            return False
++        # Reserve BEFORE any device-to-host copy. Includes a conservative archive
++        # header/metadata allowance. Shared flock enforces one directory-wide cap
++        # across TP/PP/DP processes, not a per-worker cap.
++        reservation = batch * vocab * 4 + batch * (4 + 4 + 4 + 8 + 8) + HEADER_ALLOWANCE
++        if not self.thread_lock.acquire(blocking=False):
++            return False
++        try:
++            with os.fdopen(_open_private(self.root / "capture.lock", os.O_RDWR), "r+") as lock:
++                try:
++                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
++                except BlockingIOError:
++                    self.last_status = "SKIP_WRITER_BUSY"
++                    return False
++                budget = _read_json(self.root / "budget.json")
++                if (set(budget) != {"batches", "rows", "bytes_reserved"}
++                        or any(type(value) is not int or value < 0 for value in budget.values())):
++                    raise ValueError("Invalid shared capture budget")
++                if (budget["batches"] >= cfg["max_batches"] or
++                        budget["rows"] + batch > cfg["max_rows"] or
++                        budget["bytes_reserved"] + reservation > cfg["max_bytes"]):
++                    self.last_status = "BUDGET_EXHAUSTED"
++                    self.stopped = True
++                    return False
++                sequence = budget["batches"]
++                budget["batches"] += 1
++                budget["rows"] += batch
++                budget["bytes_reserved"] += reservation
++                # Failed attempts stay charged. A crash can reduce evidence, not
++                # bypass the byte/row/file cap. Truncation is under the lock.
++                with os.fdopen(_open_private(self.root / "budget.json", os.O_WRONLY), "w") as f:
++                    f.truncate(0)
++                    json.dump(budget, f, sort_keys=True)
++                    f.flush()
++                    os.fsync(f.fileno())
++                start = time.perf_counter()
++                index = mapping.to(dtype=torch.long)
++                metadata = {
++                    "schema": SCHEMA,
++                    "origin": "synthetic_cpu_fixture" if logits.device.type == "cpu" else "runtime_pre_top_p",
++                    "source_point": "V2 Sampler._sample_random/native before apply_top_k_top_p",
++                    "shape": [batch, vocab], "source_stride": list(logits.stride()),
++                    "dtype": "float32", "use_fp64_gumbel": bool(use_fp64),
++                    "row_mapping": "normalized; exact per-row seed, temperature and position",
++                    "split_setting": os.environ.get("VLLM_K5_TOPP_SPLITS", "0"),
++                    "reuse_probs": os.environ.get("VLLM_FN_TOPP_REUSE_PROBS", "0"),
++                    "elapsed_since_arm_seconds": elapsed,
++                }
++                arrays = {
++                    "logits": logits.detach().cpu().numpy().copy(),
++                    "top_p": p.detach().cpu().numpy().copy(),
++                    "top_k": np.empty((0,), dtype=np.int32) if k is None else k.detach().cpu().numpy().copy(),
++                    "temperature": temperature.index_select(0, index).detach().cpu().numpy().copy(),
++                    "seeds": seeds.index_select(0, index).detach().cpu().numpy().copy(),
++                    "positions": positions.detach().cpu().numpy().copy(),
++                }
++                metadata["host_copy_seconds"] = time.perf_counter() - start
++                encoded = json.dumps(metadata, sort_keys=True).encode()
++                if len(encoded) > 8192:
++                    raise ValueError("Capture metadata exceeds bounded allowance")
++                arrays["metadata"] = np.frombuffer(encoded, dtype=np.uint8)
++                if sum(array.nbytes for array in arrays.values()) + 4096 > reservation:
++                    raise ValueError("Capture payload exceeds reservation before write")
++                path = self.root / f"batch-{sequence:04d}.npz"
++                created = False
++                try:
++                    fd = _open_private(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
++                    created = True
++                    with os.fdopen(fd, "wb") as f:
++                        np.savez(f, **arrays)  # ZIP_STORED, no pickle or compression.
++                        if f.tell() > reservation:
++                            raise ValueError("Capture exceeded its reserved byte budget")
++                except BaseException:
++                    # Remove only this newly created record. Failed reservations
++                    # intentionally remain consumed to preserve global bounds.
++                    if created and path.is_file() and not path.is_symlink():
++                        path.unlink()
++                    raise
++                self.last_status = "CAPTURED"
++                return True
++        finally:
++            self.thread_lock.release()
++
++
++_SESSION: CaptureSession | None = None
++_DISABLED = False
++
++
++def capture_before_top_p(root: str, logits: torch.Tensor, k: torch.Tensor | None,
++                         p: torch.Tensor | None, mapping: torch.Tensor,
++                         temperature: torch.Tensor, seeds: torch.Tensor,
++                         positions: torch.Tensor, *, use_fp64: bool = False) -> None:
++    """Best-effort observer: cannot change logits, RNG, or sampling success."""
++    global _SESSION, _DISABLED
++    if _DISABLED:
++        return
++    try:
++        if _SESSION is None:
++            _SESSION = CaptureSession(Path(root))
++        _SESSION.capture(logits, k, p, mapping, temperature, seeds, positions,
++                         use_fp64=use_fp64)
++    except Exception as exc:
++        _DISABLED = True
++        # Do not log paths, data, tokens, seeds, or exception messages.
++        LOGGER.warning("K5 logit capture disabled after %s", type(exc).__name__)
+diff -ruN a/vllm/v1/sample/ops/topk_topp_triton.py b/vllm/v1/sample/ops/topk_topp_triton.py
+--- a/vllm/v1/sample/ops/topk_topp_triton.py	2026-10-30 14:07:36
++++ b/vllm/v1/sample/ops/topk_topp_triton.py	2026-10-31 11:16:07
+@@ -8,6 +8,7 @@
+ 
+ """
+ 
++import os
+ from typing import Any
+ 
+ import torch
+@@ -31,6 +32,15 @@
+ _TRITON_TABLE_CACHE: dict[tuple[torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
+ _TRITON_BUFFER_CACHE: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
+ 
++# K5: optional arithmetic-preserving optimization for the native split top-p
++# pipeline. The sampler's per-request Gumbel RNG and nucleus algorithm are
++# unchanged. Set before importing vLLM; stock behavior is the default.
++_FN_TOPP_REUSE_PROBS = os.environ.get("VLLM_FN_TOPP_REUSE_PROBS", "0") == "1"
++# Existing candidate-branch selector, not a replacement sampler.
++_FN_TOPP_SPLITS = int(os.environ.get("VLLM_K5_TOPP_SPLITS", "0"))
++if _FN_TOPP_SPLITS not in (0, 1, 2, 4, 8, 16, 32):
++    raise ValueError("VLLM_K5_TOPP_SPLITS must be 0 or a power of two through 32")
++
+ # fmt: off
+ _NORMAL_CDF_TO_SIGMA_TABLE = [
+   3.656,  3.650,  3.650,  3.650,  3.626,  3.626,  3.626,  3.514,  3.514,  3.503, 
+@@ -988,10 +998,54 @@
+ _TRITON_SPLIT_CACHE: dict[torch.device, dict[str, torch.Tensor]] = {}
+ 
+ 
++def _get_topp_split_workspace(
++    device: torch.device, vocab_size: int, *, reuse_probs: bool
++) -> dict[str, torch.Tensor]:
++    ws = _TRITON_SPLIT_CACHE.get(device)
++    if ws is None:
++        ws = {
++            "stats": torch.empty(
++                (_SPLIT_MAX_BATCH * _SPLIT_MAX_SPLITS, 4),
++                dtype=torch.float32,
++                device=device,
++            ),
++            "parts": torch.empty(
++                (_SPLIT_MAX_BATCH, _SPLIT_ROUNDS, _SPLIT_MAX_SPLITS, _SPLIT_FANOUT, 3),
++                dtype=torch.float32,
++                device=device,
++            ),
++        }
++        _TRITON_SPLIT_CACHE[device] = ws
++    if reuse_probs:
++        # Fixed batch capacity avoids reallocating a captured graph's buffer
++        # as active batch size changes. Keep the vocabulary in the key so a
++        # second model cannot silently reuse a buffer with the wrong stride.
++        key = f"probs_{vocab_size}"
++        if key not in ws:
++            ws[key] = torch.empty(
++                (_SPLIT_MAX_BATCH, vocab_size), dtype=torch.float32, device=device
++            )
++    return ws
++
++
++def reserve_topp_split_workspace(device: torch.device, vocab_size: int) -> None:
++    """Reserve opt-in persistent scratch before native GPU memory profiling.
++
++    V2's dummy sampler may skip top-p. Its real Sampler constructor therefore
++    reserves this workspace before GPUWorker.determine_available_memory(), so
++    the persistent allocation is included in memory_profiling.total_consumed
++    and subtracted from automatic KV-cache capacity. Flag-off reserves nothing.
++    """
++    if _FN_TOPP_REUSE_PROBS:
++        _get_topp_split_workspace(device, vocab_size, reuse_probs=True)
++
++
+ def _topp_split_count(batch_size: int, num_sm: int) -> int:
+     splits = 1
+     while splits < _SPLIT_MAX_SPLITS and splits * 2 * batch_size <= num_sm:
+         splits *= 2
++    if _FN_TOPP_SPLITS and 16 <= batch_size <= _SPLIT_MAX_BATCH:
++        splits = max(_FN_TOPP_SPLITS, splits)
+     return splits
+ 
+ 
+@@ -1231,9 +1285,11 @@
+     LOGITS_STRIDE_0,
+     STATS,
+     PARTS,
++    PROBS,
+     K,
+     P,
+     ROUND,
++    CACHE_PROBS: tl.constexpr,
+     HAS_K: tl.constexpr,
+     S: tl.constexpr,
+     F: tl.constexpr,
+@@ -1312,8 +1368,25 @@
+     minl = tl.full([F], 1.0, dtype=tl.float32)
+     nmin = tl.zeros([F], dtype=tl.float32)
+     for i in range(start, end, BLOCK):
+-        x = tl.load(ROW + i + offs, mask=i + offs < end, other=-float("inf"))
+-        pr = tl.exp(x - M) / Z
++        if CACHE_PROBS and ROUND > 0:
++            pr = tl.load(
++                PROBS + row.to(tl.int64) * VOCAB_SIZE + i + offs,
++                mask=i + offs < end,
++                other=0.0,
++            )
++        else:
++            x = tl.load(ROW + i + offs, mask=i + offs < end, other=-float("inf"))
++            pr = tl.exp(x - M) / Z
++            if CACHE_PROBS:
++                # Round zero computes every eligible slice before any later
++                # round can read it on this stream. Store the same FP32 value
++                # used below; the pivot arithmetic and reduction order stay
++                # identical to the stock implementation.
++                tl.store(
++                    PROBS + row.to(tl.int64) * VOCAB_SIZE + i + offs,
++                    pr,
++                    mask=i + offs < end,
++                )
+         pr2 = tl.broadcast_to(pr[None, :], (F, BLOCK))
+         above = pr2 > pivs[:, None]
+         mass += tl.sum(tl.where(above, pr2, 0.0), axis=1)
+@@ -1353,6 +1426,7 @@
+         p=TritonWarmupTensor(torch.float32),
+         round=round,
+         num_sm=num_sm,
++        probs=TritonWarmupTensor(torch.float32) if _FN_TOPP_REUSE_PROBS else None,
+     )
+ 
+ 
+@@ -1368,6 +1442,7 @@
+     p: torch.Tensor,
+     round: int,
+     num_sm: int,
++    probs: torch.Tensor | None = None,
+ ) -> DispatchSpec:
+     batch_size, vocab_size = logits.shape
+     splits = _topp_split_count(batch_size, num_sm)
+@@ -1377,6 +1452,8 @@
+         S=splits,
+         F=_SPLIT_FANOUT,
+         NUM_ROUNDS=_SPLIT_ROUNDS,
++        PROBS=probs if probs is not None else logits,
++        CACHE_PROBS=probs is not None,
+         VOCAB_SIZE=vocab_size,
+         BLOCK=2048,
+         num_warps=8,
+@@ -1389,9 +1466,11 @@
+     LOGITS_STRIDE_0,
+     STATS,
+     PARTS,
++    PROBS,
+     K,
+     P,
+     HAS_K: tl.constexpr,
++    CACHE_PROBS: tl.constexpr,
+     MASK_VALUE: tl.constexpr,
+     S: tl.constexpr,
+     F: tl.constexpr,
+@@ -1506,7 +1585,15 @@
+             # reproduces it bitwise on any platform. (The log/exp round-trip
+             # to logit space loses ~1e-6 to cancellation, breaking any
+             # absolute tolerance.)
+-            dmask = tl.exp(x - M) / Z == dup
++            if CACHE_PROBS:
++                pr = tl.load(
++                    PROBS + row.to(tl.int64) * VOCAB_SIZE + i + offs,
++                    mask=mask_n,
++                    other=0.0,
++                )
++            else:
++                pr = tl.exp(x - M) / Z
++            dmask = pr == dup
+             cum = tl.cumsum(dmask.to(tl.int32)).to(tl.float32) + num_preceding
+             keep_dup = dmask & (cum <= numkeep)
+             keep = keep & (~dmask | keep_dup)
+@@ -1534,6 +1621,7 @@
+         p=TritonWarmupTensor(torch.float32),
+         mask_value=float("-inf"),
+         num_sm=num_sm,
++        probs=TritonWarmupTensor(torch.float32) if _FN_TOPP_REUSE_PROBS else None,
+     )
+ 
+ 
+@@ -1549,6 +1637,7 @@
+     p: torch.Tensor,
+     mask_value: float,
+     num_sm: int,
++    probs: torch.Tensor | None = None,
+ ) -> DispatchSpec:
+     batch_size, vocab_size = logits.shape
+     splits = _topp_split_count(batch_size, num_sm)
+@@ -1558,6 +1647,8 @@
+         S=splits,
+         F=_SPLIT_FANOUT,
+         NUM_ROUNDS=_SPLIT_ROUNDS,
++        PROBS=probs if probs is not None else logits,
++        CACHE_PROBS=probs is not None,
+         VOCAB_SIZE=vocab_size,
+         BLOCK=8192,
+         num_warps=8,
+@@ -1570,18 +1661,22 @@
+     p: torch.Tensor,
+     mask_value: float,
+     num_sm: int,
++    *,
++    reuse_probs: bool | None = None,
+ ) -> None:
+-    """Split-row top-p pipeline for small batches; masks logits in place."""
+-    ws = _TRITON_SPLIT_CACHE.get(logits.device)
+-    if ws is None:
+-        ws = {
+-            "stats": logits.new_empty((_SPLIT_MAX_BATCH * _SPLIT_MAX_SPLITS, 4)),
+-            "parts": logits.new_empty(
+-                (_SPLIT_MAX_BATCH, _SPLIT_ROUNDS, _SPLIT_MAX_SPLITS, _SPLIT_FANOUT, 3)
+-            ),
+-        }
+-        _TRITON_SPLIT_CACHE[logits.device] = ws
++    """Split-row top-p pipeline; optionally reuse first-sweep probabilities.
+ 
++    The optional override is used by the differential GPU qualification tool.
++    Production calls use the import-time feature flag. All kernel launches are
++    on the caller's current stream and remain CUDA-graph compatible.
++    """
++    if reuse_probs is None:
++        reuse_probs = _FN_TOPP_REUSE_PROBS
++    ws = _get_topp_split_workspace(
++        logits.device, logits.shape[1], reuse_probs=reuse_probs
++    )
++    probs = ws[f"probs_{logits.shape[1]}"] if reuse_probs else None
++
+     _topp_split_stats(
+         logits,
+         ws["stats"],
+@@ -1598,6 +1693,7 @@
+             p,
+             round_i,
+             num_sm,
++            probs,
+         )
+     _topp_split_mask(
+         logits,
+@@ -1607,6 +1703,7 @@
+         p,
+         mask_value,
+         num_sm,
++        probs,
+     )
+ 
+ 
+diff -ruN a/vllm/v1/worker/gpu/sample/sampler.py b/vllm/v1/worker/gpu/sample/sampler.py
+--- a/vllm/v1/worker/gpu/sample/sampler.py	2026-10-30 14:07:36
++++ b/vllm/v1/worker/gpu/sample/sampler.py	2026-10-31 11:16:07
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import os
+ from collections.abc import Sequence
+ 
+ import numpy as np
+@@ -17,6 +18,7 @@
+     xpu_sample,
+     xpu_sampler_supported,
+ )
++from vllm.v1.sample.ops.topk_topp_triton import reserve_topp_split_workspace
+ from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
+ from vllm.v1.worker.gpu.metrics.logits import get_num_nans
+ from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
+@@ -39,6 +41,11 @@
+ from vllm.v1.worker.gpu.states import RequestState
+ 
+ 
++# Import the observer only when explicitly configured; flag-off has no I/O.
++_K5_CAPTURE_DIR = os.environ.get("VLLM_K5_LOGIT_CAPTURE_DIR")
++if _K5_CAPTURE_DIR:
++    from vllm.v1.sample.k5_logit_capture import capture_before_top_p
++
+ class Sampler:
+     def __init__(
+         self,
+@@ -54,6 +61,12 @@
+         return_sampling_mask: bool = False,
+         custom_logits_processors: Sequence[LogitsProcessor] = (),
+     ):
++        # The dummy profile batch may skip top-p. Reserve opt-in persistent
++        # scratch now so automatic KV-cache sizing counts it even in that case.
++        # ROCm also uses PyTorch's CUDA device type and the native split path.
++        if device.type == "cuda":
++            reserve_topp_split_workspace(device, vocab_size)
++
+         self.logprobs_mode = logprobs_mode
+         self.compute_nans = envs.VLLM_COMPUTE_NANS_IN_LOGITS  # False by default.
+         self.use_fp64_gumbel = use_fp64_gumbel
+@@ -342,6 +355,13 @@
+             else:  # Use XPU sampler
+                 sampled, _ = xpu_sample(processed_logits, top_k, top_p)
+         else:
++            if _K5_CAPTURE_DIR:
++                capture_before_top_p(
++                    _K5_CAPTURE_DIR, processed_logits, top_k, top_p,
++                    expanded_idx_mapping, self.sampling_states.temperature.gpu,
++                    self.sampling_states.seeds.gpu, pos,
++                    use_fp64=self.use_fp64_gumbel,
++                )
+             processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
+             sampled = gumbel_sample(
+                 processed_logits,

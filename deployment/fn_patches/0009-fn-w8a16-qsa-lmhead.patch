@@ -1,0 +1,231 @@
+Binary files a2/vllm/model_executor/layers/quantization/__pycache__/fn_gdn_w8.cpython-313.pyc and b2/vllm/model_executor/layers/quantization/__pycache__/fn_gdn_w8.cpython-313.pyc differ
+diff -ruN a2/vllm/model_executor/layers/quantization/fn_gdn_w8.py b2/vllm/model_executor/layers/quantization/fn_gdn_w8.py
+--- a/vllm/model_executor/layers/quantization/fn_gdn_w8.py	2026-10-28 00:49:36
++++ b/vllm/model_executor/layers/quantization/fn_gdn_w8.py	2026-10-28 00:50:07
+@@ -1,10 +1,16 @@
+ # SPDX-License-Identifier: Apache-2.0
+-# fn A2: online INT8 weight-only quantization (W8A16) of the bf16 GatedDeltaNet projections of an INC/auto-round
+-# checkpoint, run with the Marlin uint8b128 kernel. Opt-in with VLLM_FN_GDN_W8=1 (inert otherwise).
++# fn A2: online INT8 weight-only quantization (W8A16) of bf16 dense projections of an INC/auto-round checkpoint, run
++# with the Marlin uint8b128 kernel. Opt-in, inert otherwise:
++#   VLLM_FN_GDN_W8=1          linear layers whose prefix matches VLLM_FN_GDN_W8_TARGETS (default: the GatedDeltaNet
++#                             in_proj_qkvz / out_proj; add QSA with r".*\.(linear_attn\.(in_proj_qkvz|out_proj)|
++#                             self_attn\.(qkv_proj|o_proj))$")
++#   VLLM_FN_LM_HEAD_W8=1      the lm_head (Qwen4Exp hook; logits path must use the model dtype)
++#   VLLM_FN_GDN_W8_CHECK=1    load-time check of the first two layers and the lm_head: Marlin output vs a dequantized
++#                             fp32 reference
+ #
+ # Rule: symmetric, per output channel, scale = max|w| / 127 computed in fp32, integers round(w / scale) clamped to
+ # [-128, 127], scale stored as bf16. On Flash-Next this reproduces Merlin 3.0.0's compressed-tensors INT8 GDN checkpoint
+-# integers exactly (checked on layers 0, 1, 25, 46 against halt95's checkpoint), so the served weights are Merlin's.
++# integers exactly (checked on layers 0, 1, 25, 46 against halt95's checkpoint), so the served GDN weights are Merlin's.
+ # Each TP rank quantizes its own shard: per output channel for column-parallel, per output channel of the local K slice
+ # for row-parallel (partial sums are all-reduced as before).
+ 
+@@ -16,14 +22,15 @@
+ from vllm import _custom_ops as ops
+ from vllm.logger import init_logger
+ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
++from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+     apply_gptq_marlin_linear,
+     marlin_make_empty,
++    marlin_pad_dim,
+     marlin_pad_qweight,
+     marlin_pad_scales,
+     marlin_padded_nk,
+     marlin_permute_bias,
+-    marlin_pad_dim,
+     marlin_permute_scales,
+ )
+ from vllm.model_executor.utils import replace_parameter
+@@ -32,13 +39,15 @@
+ logger = init_logger(__name__)
+ 
+ FN_GDN_W8 = os.environ.get("VLLM_FN_GDN_W8", "0") == "1"
++FN_LM_HEAD_W8 = os.environ.get("VLLM_FN_LM_HEAD_W8", "0") == "1"
++FN_GDN_W8_CHECK = os.environ.get("VLLM_FN_GDN_W8_CHECK", "0") == "1"
+ _TARGETS = re.compile(
+     os.environ.get(
+         "VLLM_FN_GDN_W8_TARGETS",
+         r".*\.linear_attn\.(in_proj_qkvz|in_proj_qkv|in_proj_z|out_proj)$",
+     )
+ )
+-FN_GDN_W8_CHECK = os.environ.get("VLLM_FN_GDN_W8_CHECK", "0") == "1"
++_ROWS_PER_CHUNK = 8192
+ _N_DONE = [0, 0]  # layers, bytes saved
+ 
+ 
+@@ -48,8 +57,15 @@
+     return method
+ 
+ 
++def maybe_lm_head_w8(lm_head) -> None:
++    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
++
++    if FN_LM_HEAD_W8 and type(lm_head.quant_method) is UnquantizedEmbeddingMethod and lm_head.bias is None:
++        lm_head.quant_method = FnLmHeadW8A16Method()
++
++
+ def quantize_w8_per_channel(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+-    """(N, K) float weight -> (int8 values as int32 in [-128, 127], bf16-representable fp32 scale (N,))."""
++    """(N, K) float weight -> (int8 values as int32 in [-128, 127], fp32 scale (N,))."""
+     wf = w.float()
+     scale = (wf.abs().amax(dim=1) / 127.0).clamp(min=1e-10)
+     q = torch.round(wf / scale[:, None]).clamp_(-128, 127).to(torch.int32)
+@@ -65,52 +81,93 @@
+     return packed.to(torch.int32).contiguous()
+ 
+ 
++def quantize_and_pack(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """Row-chunked so a 1.27 GB lm_head does not need several GB of fp32 / int64 temporaries."""
++    n, k = w.shape
++    packed = torch.empty((k // 4, n), dtype=torch.int32, device=w.device)
++    scale = torch.empty((n,), dtype=torch.float32, device=w.device)
++    for r0 in range(0, n, _ROWS_PER_CHUNK):
++        r1 = min(n, r0 + _ROWS_PER_CHUNK)
++        q, s = quantize_w8_per_channel(w[r0:r1])
++        packed[:, r0:r1] = pack_gptq_u8(q)
++        scale[r0:r1] = s
++    return packed, scale
++
++
++def _to_marlin_w8(layer: torch.nn.Module, what: str) -> None:
++    w = layer.weight.data
++    n, k = w.shape
++    dtype = w.dtype
++    check = FN_GDN_W8_CHECK and (_N_DONE[0] < 2 or what == "lm_head")
++    if check:   # reference on the first rows: x @ (q * scale)^T in fp32, and the bf16 weight's own output
++        rows = min(n, 4096)
++        q0, s0 = quantize_w8_per_channel(w[:rows])
++        x = torch.randn(8, k, device=w.device, dtype=dtype)
++        ref_q = x.float() @ (q0.float() * s0.to(dtype).float()[:, None]).t()
++        ref_bf = x.float() @ w[:rows].float().t()
++        del q0, s0
++    packed, scale = quantize_and_pack(w)
++    padded_n, padded_k = marlin_padded_nk(n, k, -1)
++    marlin_q = ops.gptq_marlin_repack(marlin_pad_qweight(packed, n, k, padded_n, padded_k), size_k=padded_k,
++                                      size_n=padded_n, num_bits=8)
++    s = marlin_pad_scales(scale.to(dtype).view(1, n), n, k, padded_n, padded_k, -1)
++    marlin_s = marlin_permute_scales(s, size_k=padded_k, size_n=padded_n, group_size=-1)
++    del packed, scale
++    replace_parameter(layer, "weight", marlin_q)
++    layer.register_parameter("weight_scale", torch.nn.Parameter(marlin_s, requires_grad=False))
++    layer.weight_zp = marlin_make_empty(w.device)
++    if getattr(layer, "bias", None) is not None:
++        layer.bias.data = marlin_permute_bias(marlin_pad_dim(layer.bias, n, padded_n))
++    layer.fn_w8_nk = (n, k)
++    if check:
++        y = _apply_w8(layer, x).float()[:, :rows]
++        logger.info("fn A2 check %s (%d x %d): Marlin vs dequant ref rel err %.2e, vs bf16 weight rel err %.2e", what,
++                    n, k, ((y - ref_q).norm() / ref_q.norm()).item(), ((y - ref_bf).norm() / ref_bf.norm()).item())
++    _N_DONE[0] += 1
++    _N_DONE[1] += n * k * (w.element_size() - 1)
++    if _N_DONE[0] == 1 or _N_DONE[0] % 12 == 0 or what == "lm_head":
++        logger.info("fn A2: W8A16 Marlin on %d projection(s) (last: %s), %.3f GiB of weights saved on this rank",
++                    _N_DONE[0], what, _N_DONE[1] / 2**30)
++
++
++def _apply_w8(layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
++    n, k = layer.fn_w8_nk
++    return apply_gptq_marlin_linear(
++        input=x,
++        weight=layer.weight,
++        weight_scale=layer.weight_scale,
++        weight_zp=layer.weight_zp,
++        workspace=None,
++        wtype=scalar_types.uint8b128,
++        output_size_per_partition=n,
++        input_size_per_partition=k,
++        bias=bias,
++    )
++
++
+ class FnGdnW8A16LinearMethod(UnquantizedLinearMethod):
+     """Loads the bf16 weight like UnquantizedLinearMethod, then requantizes it to INT8 Marlin after loading."""
+ 
+     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+-        w = layer.weight.data
+-        n, k = w.shape
+-        assert (n, k) == (layer.output_size_per_partition, layer.input_size_per_partition), (w.shape,)
+-        dtype = w.dtype
+-        q, scale = quantize_w8_per_channel(w)
+-        padded_n, padded_k = marlin_padded_nk(n, k, -1)
+-        qweight = marlin_pad_qweight(pack_gptq_u8(q), n, k, padded_n, padded_k)
+-        marlin_q = ops.gptq_marlin_repack(qweight, size_k=padded_k, size_n=padded_n, num_bits=8)
+-        s = marlin_pad_scales(scale.to(dtype).view(1, n), n, k, padded_n, padded_k, -1)
+-        marlin_s = marlin_permute_scales(s, size_k=padded_k, size_n=padded_n, group_size=-1)
+-        check = FN_GDN_W8_CHECK and _N_DONE[0] < 2
+-        if check:   # reference: x @ (q * scale)^T in fp32, and the bf16 weight's own output
+-            x = torch.randn(8, k, device=w.device, dtype=dtype)
+-            ref_q = x.float() @ (q.float() * scale.to(dtype).float()[:, None]).t()
+-            ref_bf = x.float() @ w.float().t()
+-        del q, qweight
+-        replace_parameter(layer, "weight", marlin_q)
+-        layer.register_parameter("weight_scale", torch.nn.Parameter(marlin_s, requires_grad=False))
+-        layer.weight_zp = marlin_make_empty(w.device)
+-        if getattr(layer, "bias", None) is not None:
+-            layer.bias.data = marlin_permute_bias(marlin_pad_dim(layer.bias, n, padded_n))
+-        layer.fn_w8_nk = (n, k)
+-        if check:
+-            y = self.apply(layer, x).float()
+-            logger.info("fn A2 check (%d x %d): Marlin vs dequant ref rel err %.2e, vs bf16 weight rel err %.2e", n, k,
+-                        ((y - ref_q).norm() / ref_q.norm()).item(), ((y - ref_bf).norm() / ref_bf.norm()).item())
+-        _N_DONE[0] += 1
+-        _N_DONE[1] += n * k * (w.element_size() - 1)
+-        if _N_DONE[0] == 1 or _N_DONE[0] % 12 == 0:
+-            logger.info("fn A2: GDN W8A16 Marlin on %d projection(s), %.3f GiB of weights saved on this rank",
+-                        _N_DONE[0], _N_DONE[1] / 2**30)
++        assert tuple(layer.weight.shape) == (layer.output_size_per_partition, layer.input_size_per_partition)
++        _to_marlin_w8(layer, "linear")
+ 
+     def apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+-        n, k = layer.fn_w8_nk
+-        return apply_gptq_marlin_linear(
+-            input=x,
+-            weight=layer.weight,
+-            weight_scale=layer.weight_scale,
+-            weight_zp=layer.weight_zp,
+-            workspace=None,
+-            wtype=scalar_types.uint8b128,
+-            output_size_per_partition=n,
+-            input_size_per_partition=k,
+-            bias=bias,
+-        )
++        return _apply_w8(layer, x, bias)
++
++
++class FnLmHeadW8A16Method(QuantizeMethodBase):
++    """lm_head: weights were created by UnquantizedEmbeddingMethod; requantized to INT8 Marlin after loading.
++    Not an Unquantized* subclass on purpose: a head_dtype != model dtype path must fail instead of reading lm_head.weight."""
++
++    def create_weights(self, *args, **kwargs):
++        raise RuntimeError("FnLmHeadW8A16Method is installed after the lm_head weights exist")
++
++    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        _to_marlin_w8(layer, "lm_head")
++
++    def apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
++        return _apply_w8(layer, x, bias)
++
++    def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
++        raise RuntimeError("the INT8 lm_head is not an input embedding")
+diff -ruN a2/vllm/models/qwen4_exp/nvidia/model.py b2/vllm/models/qwen4_exp/nvidia/model.py
+--- a/vllm/models/qwen4_exp/nvidia/model.py	2026-10-28 00:49:36
++++ b/vllm/models/qwen4_exp/nvidia/model.py	2026-10-28 00:51:24
+@@ -30,6 +30,7 @@
+     MambaStateShapeCalculator,
+ )
+ from vllm.model_executor.layers.quantization import QuantizationConfig
++from vllm.model_executor.layers.quantization.fn_gdn_w8 import maybe_lm_head_w8
+ from vllm.model_executor.layers.vocab_parallel_embedding import (
+     ParallelLMHead,
+     VocabParallelEmbedding,
+@@ -766,6 +767,7 @@
+                 config.hidden_size,
+                 prefix=maybe_prefix(prefix, "lm_head"),
+             )
++            maybe_lm_head_w8(self.lm_head)
+         else:
+             # Logits exist on the last pipeline stage only.
+             self.lm_head = PPMissingLayer()

@@ -1,0 +1,72 @@
+--- a/vllm/model_executor/layers/quantization/fn_gdn_w8.py	2026-10-28 19:23:05
++++ b/vllm/model_executor/layers/quantization/fn_gdn_w8.py	2026-10-28 19:23:31
+@@ -7,6 +7,9 @@
+ #   VLLM_FN_LM_HEAD_W8=1      the lm_head (Qwen4Exp hook; logits path must use the model dtype)
+ #   VLLM_FN_GDN_W8_CHECK=1    load-time check of the first two layers and the lm_head: Marlin output vs a dequantized
+ #                             fp32 reference
++#   VLLM_FN_GDN_W8_CHECK_ALL=1  (with _CHECK) check every quantized projection, not just the first two and the lm_head
++#   VLLM_FN_W8_HASH_DIR=<dir>   one JSON line per quantized projection per rank (shape, sha256 of the INT8 codes and of
++#                               the bf16 scales, check errors) in <dir>/w8_rank<R>.jsonl
+ #
+ # Rule: symmetric, per output channel, scale = max|w| / 127 computed in fp32, integers round(w / scale) clamped to
+ # [-128, 127], scale stored as bf16. On Flash-Next this reproduces Merlin 3.0.0's compressed-tensors INT8 GDN checkpoint
+@@ -14,6 +17,8 @@
+ # Each TP rank quantizes its own shard: per output channel for column-parallel, per output channel of the local K slice
+ # for row-parallel (partial sums are all-reduced as before).
+ 
++import hashlib
++import json
+ import os
+ import re
+ 
+@@ -41,6 +46,8 @@
+ FN_GDN_W8 = os.environ.get("VLLM_FN_GDN_W8", "0") == "1"
+ FN_LM_HEAD_W8 = os.environ.get("VLLM_FN_LM_HEAD_W8", "0") == "1"
+ FN_GDN_W8_CHECK = os.environ.get("VLLM_FN_GDN_W8_CHECK", "0") == "1"
++FN_GDN_W8_CHECK_ALL = os.environ.get("VLLM_FN_GDN_W8_CHECK_ALL", "0") == "1"
++_HASH_DIR = os.environ.get("VLLM_FN_W8_HASH_DIR")
+ _TARGETS = re.compile(
+     os.environ.get(
+         "VLLM_FN_GDN_W8_TARGETS",
+@@ -98,7 +105,7 @@
+     w = layer.weight.data
+     n, k = w.shape
+     dtype = w.dtype
+-    check = FN_GDN_W8_CHECK and (_N_DONE[0] < 2 or what == "lm_head")
++    check = FN_GDN_W8_CHECK and (FN_GDN_W8_CHECK_ALL or _N_DONE[0] < 2 or what == "lm_head")
+     if check:   # reference on the first rows: x @ (q * scale)^T in fp32, and the bf16 weight's own output
+         rows = min(n, 4096)
+         q0, s0 = quantize_w8_per_channel(w[:rows])
+@@ -107,6 +114,11 @@
+         ref_bf = x.float() @ w[:rows].float().t()
+         del q0, s0
+     packed, scale = quantize_and_pack(w)
++    rec = None
++    if _HASH_DIR:
++        rec = {"what": what, "n": n, "k": k,
++               "sha_q": hashlib.sha256(packed.cpu().numpy().tobytes()).hexdigest()[:16],
++               "sha_s": hashlib.sha256(scale.to(dtype).float().cpu().numpy().tobytes()).hexdigest()[:16]}
+     padded_n, padded_k = marlin_padded_nk(n, k, -1)
+     marlin_q = ops.gptq_marlin_repack(marlin_pad_qweight(packed, n, k, padded_n, padded_k), size_k=padded_k,
+                                       size_n=padded_n, num_bits=8)
+@@ -121,8 +133,19 @@
+     layer.fn_w8_nk = (n, k)
+     if check:
+         y = _apply_w8(layer, x).float()[:, :rows]
++        e_q, e_bf = ((y - ref_q).norm() / ref_q.norm()).item(), ((y - ref_bf).norm() / ref_bf.norm()).item()
+         logger.info("fn A2 check %s (%d x %d): Marlin vs dequant ref rel err %.2e, vs bf16 weight rel err %.2e", what,
+-                    n, k, ((y - ref_q).norm() / ref_q.norm()).item(), ((y - ref_bf).norm() / ref_bf.norm()).item())
++                    n, k, e_q, e_bf)
++        if rec is not None:
++            rec.update(check_rows=rows, err_vs_dequant=e_q, err_vs_bf16=e_bf)
++    if rec is not None:
++        try:
++            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
++            os.makedirs(_HASH_DIR, exist_ok=True)
++            with open(os.path.join(_HASH_DIR, f"w8_rank{rank}.jsonl"), "a") as f:
++                f.write(json.dumps(rec) + "\n")
++        except Exception as e:  # noqa: BLE001 - receipts must never break loading
++            logger.warning("fn A2 hash receipt failed: %r", e)
+     _N_DONE[0] += 1
+     _N_DONE[1] += n * k * (w.element_size() - 1)
+     if _N_DONE[0] == 1 or _N_DONE[0] % 12 == 0 or what == "lm_head":

@@ -1,0 +1,2127 @@
+diff --git a/vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py b/vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py
+index 2065b38..45fe450 100644
+--- a/vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py
++++ b/vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py
+@@ -76,12 +76,99 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
+ 
+     kv_cache = owner.kv_cache
+     assert kv_cache.numel()
+-    attention_profiles = warmup_qsa_sparse_paged_attention(
+-        kv_cache,
+-        block_table_for(owner.layer_name),
+-        num_query_heads=owner.num_heads,
+-        selection_width=indexer.output_width,
+-    )
++    block_table = block_table_for(owner.layer_name)
++    if getattr(owner, "kv_cache_nvfp4", False):
++        # Software NVFP4: the sparse kernel runs over the gather scratch (one
++        # page per query row), plus the NVFP4 writer and gather kernels.
++        from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4 import (
++            QSANvfp4Staging,
++            nvfp4_direct_mode,
++            nvfp4_prefill_mode,
++            nvfp4_scratch_dtype,
++            nvfp4_staging_capacity_pages,
++            warmup_qsa_nvfp4,
++            warmup_qsa_nvfp4_staging,
++        )
++
++        direct_all = nvfp4_direct_mode() == "all"
++        scratch = (
++            None
++            if direct_all
++            else owner.nvfp4_res.scratch(
++                kv_cache.device,
++                indexer.output_width,
++                owner.num_kv_heads,
++                owner.head_dim,
++            )
++        )
++        warmup_qsa_nvfp4(
++            kv_cache,
++            block_table,
++            scratch,
++            num_query_heads=owner.num_heads,
++            selection_width=indexer.output_width,
++        )
++        if scratch is None:
++            attention_profiles = ("direct-nvfp4",)
++        else:
++            scratch_view = scratch.buffer.transpose(1, 2)
++            if scratch_view.dtype == torch.float8_e4m3fn:
++                scratch_view = scratch_view.view(torch.uint8)
++            attention_profiles = warmup_qsa_sparse_paged_attention(
++                scratch_view,
++                scratch.block_table,
++                num_query_heads=owner.num_heads,
++                selection_width=indexer.output_width,
++            )
++        if nvfp4_prefill_mode() == "staging":
++            # Prefill staging: the stock kernel runs over the staging pages
++            # with the remapped (real-width) block table, a different
++            # specialization from the scratch one. Compile it against a
++            # meta-device stand-in of the staging buffer (shapes/strides only,
++            # no memory) and the plan/dequant kernels with a one-page launch;
++            # the real buffer is allocated on the first prefill call. A budget
++            # below one page raises here, at startup.
++            stage_dtype = nvfp4_scratch_dtype()
++            page_size = kv_cache.shape[2]
++            pages = nvfp4_staging_capacity_pages(
++                page_size, owner.num_kv_heads, owner.head_dim, stage_dtype
++            )
++            stage_meta = torch.empty(
++                (pages, page_size, owner.num_kv_heads, 2 * owner.head_dim),
++                dtype=stage_dtype,
++                device="meta",
++            ).transpose(1, 2)
++            if stage_meta.dtype == torch.float8_e4m3fn:
++                stage_meta = stage_meta.view(torch.uint8)
++            staging_profiles = warmup_qsa_sparse_paged_attention(
++                stage_meta,
++                block_table,
++                num_query_heads=owner.num_heads,
++                selection_width=indexer.output_width,
++            )
++            warmup_qsa_nvfp4_staging(
++                kv_cache,
++                block_table,
++                QSANvfp4Staging(
++                    1,
++                    page_size,
++                    owner.num_kv_heads,
++                    owner.head_dim,
++                    stage_dtype,
++                    kv_cache.device,
++                ),
++            )
++            logger.info(
++                "Warmed up Qwen4Exp QSA NVFP4 prefill staging kernels: %s.",
++                staging_profiles,
++            )
++    else:
++        attention_profiles = warmup_qsa_sparse_paged_attention(
++            kv_cache,
++            block_table,
++            num_query_heads=owner.num_heads,
++            selection_width=indexer.output_width,
++        )
+     logger.info(
+         "Warmed up Qwen4Exp QSA sparse attention kernels: %s.",
+         attention_profiles,
+diff --git a/vllm/models/qwen4_exp/nvidia/indexer_qsa.py b/vllm/models/qwen4_exp/nvidia/indexer_qsa.py
+index c8ffa0d..904eb5e 100644
+--- a/vllm/models/qwen4_exp/nvidia/indexer_qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/indexer_qsa.py
+@@ -304,9 +304,20 @@ class QSAIndexer(nn.Module):
+                 self.index_head_dim,
+                 dtype=self.indexer_dtype,
+             )
+-            main_kv_cache = attn.kv_cache.transpose(1, 2)
+-            if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+-                main_kv_cache = main_kv_cache.view(torch.float8_e4m3fn)
++            main_slot_mapping = slot_mapping[:num_tokens]
++            if getattr(attn, "kv_cache_nvfp4", False):
++                # Software NVFP4: the fused kernel writes BF16 K|V into a
++                # one-token-per-page staging view; QSA's _run_qsa packs it.
++                main_kv_cache = attn.nvfp4_stage
++                main_slot_mapping = torch.where(
++                    main_slot_mapping >= 0,
++                    attn.nvfp4_stage_rows[:num_tokens],
++                    -1,
++                )
++            else:
++                main_kv_cache = attn.kv_cache.transpose(1, 2)
++                if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
++                    main_kv_cache = main_kv_cache.view(torch.float8_e4m3fn)
+             main_outputs = qsa_prepare(
+                 projected_q,
+                 raw_keys,
+@@ -336,7 +347,7 @@ class QSAIndexer(nn.Module):
+                 main_k_norm_weight=attn.k_norm.weight,
+                 main_eps=attn.q_norm.variance_epsilon,
+                 main_kv_cache=main_kv_cache,
+-                main_slot_mapping=slot_mapping[:num_tokens],
++                main_slot_mapping=main_slot_mapping,
+                 main_k_scale=attn._k_scale_float,
+                 main_v_scale=attn._v_scale_float,
+             )
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+index 401048e..56667ca 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -70,6 +70,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
+     BLOCK_M: tl.constexpr,
+     BLOCK_N: tl.constexpr,
+     IS_FP8: tl.constexpr,
++    IS_NVFP4: tl.constexpr = False,
+ ) -> None:
+     row = tl.program_id(0)
+     kv_head = tl.program_id(1)
+@@ -132,24 +133,69 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
+         valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+         # physical_page * block stride can overflow int32 for large caches.
+         safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+-        keys = tl.load(
+-            k_cache_ptr
+-            + safe_page[None, :] * stride_k_block
+-            + page_offset[None, :] * stride_k_token
+-            + kv_head * stride_k_head
+-            + dim_offsets[:, None],
+-            mask=valid[None, :],
+-            other=0.0,
+-        )
+-        values = tl.load(
+-            v_cache_ptr
+-            + safe_page[:, None] * stride_v_block
+-            + page_offset[:, None] * stride_v_token
+-            + kv_head * stride_v_head
+-            + dim_offsets[None, :],
+-            mask=valid[:, None],
+-            other=0.0,
+-        )
++        if IS_NVFP4:
++            # Software NVFP4 direct reader (VLLM_QSA_NVFP4_SW_DIRECT). Row =
++            # [HEAD_DIM/2 packed E2M1 (even elem = low nibble) | HEAD_DIM/16
++            # E4M3 scales]; k_cache_ptr / v_cache_ptr are the K / V head-slot
++            # views of the uint8 cache, strides in bytes. Layer global scales
++            # are folded into softmax_scale / output_scale on the host.
++            k_row = (
++                k_cache_ptr
++                + safe_page[None, :] * stride_k_block
++                + page_offset[None, :] * stride_k_token
++                + kv_head * stride_k_head
++            )
++            kbyte = tl.load(k_row + (dim_offsets // 2)[:, None], mask=valid[None, :], other=0)
++            knib = tl.where((dim_offsets[:, None] & 1) == 0, kbyte & 0x0F, (kbyte >> 4) & 0x0F)
++            ksb = tl.load(
++                k_row + HEAD_DIM // 2 + (dim_offsets // 16)[:, None],
++                mask=valid[None, :],
++                other=0,
++            )
++            km = (knib & 7).to(tl.float32)
++            kmag = tl.where(km < 4.0, 0.5 * km, tl.where(km < 6.0, km - 2.0, 2.0 * km - 8.0))
++            keys = (
++                tl.where((knib & 8) != 0, -kmag, kmag)
++                * ksb.to(tl.float8e4nv, bitcast=True).to(tl.float32)
++            ).to(query.dtype)
++            v_row = (
++                v_cache_ptr
++                + safe_page[:, None] * stride_v_block
++                + page_offset[:, None] * stride_v_token
++                + kv_head * stride_v_head
++            )
++            vbyte = tl.load(v_row + (dim_offsets // 2)[None, :], mask=valid[:, None], other=0)
++            vnib = tl.where((dim_offsets[None, :] & 1) == 0, vbyte & 0x0F, (vbyte >> 4) & 0x0F)
++            vsb = tl.load(
++                v_row + HEAD_DIM // 2 + (dim_offsets // 16)[None, :],
++                mask=valid[:, None],
++                other=0,
++            )
++            vm = (vnib & 7).to(tl.float32)
++            vmag = tl.where(vm < 4.0, 0.5 * vm, tl.where(vm < 6.0, vm - 2.0, 2.0 * vm - 8.0))
++            values = (
++                tl.where((vnib & 8) != 0, -vmag, vmag)
++                * vsb.to(tl.float8e4nv, bitcast=True).to(tl.float32)
++            ).to(tl.float16)
++        else:
++            keys = tl.load(
++                k_cache_ptr
++                + safe_page[None, :] * stride_k_block
++                + page_offset[None, :] * stride_k_token
++                + kv_head * stride_k_head
++                + dim_offsets[:, None],
++                mask=valid[None, :],
++                other=0.0,
++            )
++            values = tl.load(
++                v_cache_ptr
++                + safe_page[:, None] * stride_v_block
++                + page_offset[:, None] * stride_v_token
++                + kv_head * stride_v_head
++                + dim_offsets[None, :],
++                mask=valid[:, None],
++                other=0.0,
++            )
+         if IS_FP8:
+             # e4m3 -> Q dtype is exact; keep the QK dot in Q's dtype (fp8 QK
+             # measured slower here and less accurate).
+@@ -165,7 +211,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
+         probabilities = tl.where(
+             valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
+         )
+-        if IS_FP8:
++        if IS_FP8 and not IS_NVFP4:
+             # Dequant V to fp16 (not bf16) for the PV dot: P <= 1 (online
+             # softmax) so fp16 has the range, its wider mantissa is more
+             # accurate, and the fp8->fp16 upcast with an fp16 PV dot is faster.
+@@ -604,9 +650,14 @@ def qsa_sparse_paged_attention(
+     v_scale: float | None = None,
+     *,
+     output_gate: torch.Tensor,
++    is_nvfp4: bool = False,
+ ) -> torch.Tensor:
+     """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches.
+ 
++    is_nvfp4: k_cache/v_cache are uint8 K / V head-slot views [B, N, H, 144]
++    of a software-NVFP4 cache (unpacked in registers); k_scale/v_scale are
++    the layer global scales.
++
+     With fp8 caches, k_scale/v_scale are the layer's per-tensor dequant scales
+     as host floats (e.g. layer._k_scale_float/_v_scale_float): k_scale is
+     pre-multiplied into the softmax scale and v_scale becomes the kernel's
+@@ -630,13 +681,16 @@ def qsa_sparse_paged_attention(
+         raise ValueError(
+             "QSA packed indices need selection columns plus the count column"
+         )
+-    if q.shape[2] != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
++    row_width = q.shape[2] // 2 + q.shape[2] // 16 if is_nvfp4 else q.shape[2]
++    if row_width != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
+         raise ValueError("QSA sparse attention requires valid grouped-query heads")
+     head_dim = q.shape[2]
+     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
+     assert q.dtype == torch.bfloat16
+     assert k_cache.dtype == v_cache.dtype
+-    is_fp8 = k_cache.dtype == torch.float8_e4m3fn
++    is_fp8 = k_cache.dtype == torch.float8_e4m3fn or is_nvfp4
++    if is_nvfp4:
++        assert k_cache.dtype == v_cache.dtype == torch.uint8
+     if is_fp8:
+         assert k_scale is not None and v_scale is not None
+         # Host pre-multiply: fold the K dequant scale into the attention scale
+@@ -673,6 +727,11 @@ def qsa_sparse_paged_attention(
+     block_n, partial_warps, num_tiles, num_splits = _select_config(
+         q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8
+     )
++    if is_nvfp4 and block_n > 32:
++        # unpacked tiles need registers/SMEM next to the raw bytes (PR #54846)
++        block_n = 32
++        num_tiles = triton.cdiv(selection_width, block_n)
++        num_splits = min(num_splits, num_tiles)
+ 
+     # Split=1 writes output directly and compiles out all workspace accesses.
+     if num_splits == 1:
+@@ -732,8 +791,9 @@ def qsa_sparse_paged_attention(
+         BLOCK_M=block_m,
+         BLOCK_N=block_n,
+         IS_FP8=is_fp8,
++        IS_NVFP4=is_nvfp4,
+         num_warps=partial_warps,
+-        num_stages=2,
++        num_stages=1 if is_nvfp4 else 2,
+     )
+     if num_splits == 1:
+         return out
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
+new file mode 100644
+index 0000000..6a4c023
+--- /dev/null
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
+@@ -0,0 +1,1411 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Software NVFP4 main-KV cache for Qwen4Exp QSA (SM89-safe, Triton only).
++
++Env-gated by ``VLLM_QSA_NVFP4_SW=1`` together with ``--kv-cache-dtype nvfp4``.
++
++Storage (one *row* per (token, K-or-V head slot), 144 bytes for head_dim 256):
++
++    [ 128 B packed E2M1 data | 16 B E4M3 block scales ]
++
++* element 2i is the LOW nibble of byte i, element 2i+1 the HIGH nibble;
++* nibble = sign(bit 3) | magnitude code (bits 2..0) into
++  ``E2M1_VALUES = (0, .5, 1, 1.5, 2, 3, 4, 6)``;
++* one E4M3 scale byte per 16 consecutive elements;
++* value = E2M1_VALUES[code] * block_scale * layer_global_scale.
++
++The scale lives inside its own row, so rewriting a row (speculative rollback,
++page reuse) rewrites data and scale together and no scale is shared between
++tokens. Head slots: K heads are slots ``0..H-1``, V heads ``H..2H-1`` of the
++``[B, 2H, N, 144]`` layer view (same geometry the FlashInfer NVFP4 spec uses).
++
++Reads never dequantize the cache by default: ``qsa_nvfp4_gather`` copies only
++the selected rows of a request batch into a small FP8/BF16 scratch laid out like
++a paged cache (one page per query row), and the unchanged sparse attention
++kernel runs over that scratch with identity indices. That is the decode/verify
++path and the default prefill path (``VLLM_QSA_NVFP4_SW_PREFILL=gather``).
++
++Prefill chunks re-read the same context for every query row, so the gather
++costs ~1.3 KB of DRAM traffic per *selected* row (~2.7 GB per layer for a
++1024-row chunk). ``VLLM_QSA_NVFP4_SW_PREFILL=staging`` instead dequantizes each
++prefill request's pages ONCE per layer call into a shared FP8 "staging" buffer
++laid out exactly like the stock FP8 paged cache (~0.8 KB per context token) and
++runs the stock sparse kernel over it with the ORIGINAL selection indices and a
++remapped block table. ``direct`` is the packed in-register reader (alias of
++``VLLM_QSA_NVFP4_SW_DIRECT=prefill``).
++"""
++
++from __future__ import annotations
++
++import logging
++import math
++import os
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++logger = logging.getLogger(__name__)
++
++NVFP4_BLOCK = 16
++E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
++E4M3_MAX = 448.0
++# fp32(1/6): both the Triton writer and the CPU reference multiply by this
++# constant, so the block scale is bit-identical (a division would not be).
++INV_E2M1_MAX = 0.1666666716337204
++
++
++def qsa_nvfp4_sw_enabled() -> bool:
++    return os.environ.get("VLLM_QSA_NVFP4_SW", "0") == "1"
++
++
++def nvfp4_row_bytes(head_dim: int) -> int:
++    return head_dim // 2 + head_dim // NVFP4_BLOCK
++
++
++def nvfp4_scratch_dtype() -> torch.dtype:
++    mode = os.environ.get("VLLM_QSA_NVFP4_SW_SCRATCH", "fp8")
++    if mode == "fp8":
++        return torch.float8_e4m3fn
++    if mode == "bf16":
++        return torch.bfloat16
++    raise ValueError("VLLM_QSA_NVFP4_SW_SCRATCH must be 'fp8' or 'bf16'")
++
++
++def nvfp4_scratch_rows(prefill: bool = False) -> int:
++    """Decode/verify scratch rows (default 32) and the separate, larger prefill
++    row batch (default 128), allocated only when prefill rows gather
++    (PREFILL=gather); with PREFILL=staging|direct it only names the launch
++    partition that ``VLLM_QSA_NVFP4_SW_STAGING_ATTN_ROWS=gather`` reproduces."""
++    if prefill:
++        return int(os.environ.get("VLLM_QSA_NVFP4_SW_ROWS_PREFILL", "128"))
++    return int(os.environ.get("VLLM_QSA_NVFP4_SW_ROWS", "32"))
++
++
++NVFP4_PREFILL_MODES = ("gather", "staging", "direct")
++
++
++def _nvfp4_direct_env() -> str:
++    """Validated raw VLLM_QSA_NVFP4_SW_DIRECT (off | prefill | all)."""
++    mode = os.environ.get("VLLM_QSA_NVFP4_SW_DIRECT", "off")
++    if mode not in ("off", "prefill", "all"):
++        raise ValueError("VLLM_QSA_NVFP4_SW_DIRECT must be off|prefill|all")
++    return mode
++
++
++def nvfp4_prefill_env() -> str:
++    """Validated raw VLLM_QSA_NVFP4_SW_PREFILL (gather | staging | direct).
++    Unset or empty means gather."""
++    mode = os.environ.get("VLLM_QSA_NVFP4_SW_PREFILL", "") or "gather"
++    if mode not in NVFP4_PREFILL_MODES:
++        raise ValueError(
++            "VLLM_QSA_NVFP4_SW_PREFILL must be gather|staging|direct, "
++            f"got {mode!r}"
++        )
++    return mode
++
++
++def nvfp4_direct_mode() -> str:
++    """off: gather+dequant everywhere; prefill: direct packed reader for
++    prefill/chunk rows, gather for decode/verify; all: direct everywhere.
++
++    ``VLLM_QSA_NVFP4_SW_PREFILL=direct`` is an alias of ``DIRECT=prefill`` (it
++    promotes ``off`` to ``prefill``; ``DIRECT=all`` is left alone)."""
++    mode = _nvfp4_direct_env()
++    if mode == "off" and nvfp4_prefill_env() == "direct":
++        return "prefill"
++    return mode
++
++
++def nvfp4_use_direct(use_prefill_config: bool) -> bool:
++    mode = nvfp4_direct_mode()
++    return mode == "all" or (mode == "prefill" and use_prefill_config)
++
++
++def nvfp4_prefill_mode() -> str:
++    """How prefill/chunk rows (use_prefill_config=True) read the packed cache:
++
++    gather   (default) per-query-row gather + dequant into the row scratch;
++    staging  dequantize each prefill request's pages once per call into the
++             shared FP8 staging buffer, then run the stock kernel over it;
++    direct   the packed in-register reader (``DIRECT=prefill|all`` or the
++             ``PREFILL=direct`` alias).
++
++    ``DIRECT=prefill|all`` takes precedence over ``PREFILL=gather`` (it always
++    has); combining it with ``PREFILL=staging`` is ambiguous and rejected.
++    Decode/verify rows never use staging."""
++    prefill = nvfp4_prefill_env()
++    direct = _nvfp4_direct_env()
++    if prefill == "staging" and direct != "off":
++        raise ValueError(
++            "VLLM_QSA_NVFP4_SW_PREFILL=staging conflicts with "
++            f"VLLM_QSA_NVFP4_SW_DIRECT={direct}: both claim the prefill rows; "
++            "unset one of them"
++        )
++    if prefill == "direct" or direct != "off":
++        return "direct"
++    return prefill
++
++
++NVFP4_STAGING_DEFAULT_MB = 128.0
++
++
++def nvfp4_staging_mb() -> float:
++    """VLLM_QSA_NVFP4_SW_STAGING_MB: staging buffer budget in MiB. The default
++    (128) is below the 128-row prefill scratch it replaces (129 MiB + indices)
++    and holds 94 pages of 2784 tokens = two full 130848-token requests."""
++    raw = os.environ.get("VLLM_QSA_NVFP4_SW_STAGING_MB", "") or str(
++        NVFP4_STAGING_DEFAULT_MB
++    )
++    try:
++        mb = float(raw)
++    except ValueError:
++        raise ValueError(
++            f"VLLM_QSA_NVFP4_SW_STAGING_MB must be a positive number, got {raw!r}"
++        ) from None
++    if not (0.0 < mb < float("inf")):
++        raise ValueError(
++            f"VLLM_QSA_NVFP4_SW_STAGING_MB must be a positive number, got {raw!r}"
++        )
++    return mb
++
++
++def nvfp4_staging_attn_rows() -> int:
++    """VLLM_QSA_NVFP4_SW_STAGING_ATTN_ROWS: rows per sparse-attention launch
++    over the staged pages.
++
++    ``gather`` (default; alias ``exact``) = VLLM_QSA_NVFP4_SW_ROWS_PREFILL-row
++    launches, the launch partition of the gather path. The sparse kernel picks
++    its tile / split configuration from the row count of a launch, so equal
++    partitions give every output bit equal to the gather path (for batches
++    without decode rows).
++
++    ``0`` (alias ``oneshot``) = one launch for all staged rows, the stock FP8
++    path's configuration: fewer launches, but a different tile / split
++    configuration than the gather path's 128-row launches, so outputs differ
++    from it by accumulation-order noise (~8e-4 relative RMS, <= 2^-7 of the
++    largest output element; see NOTES). ``N`` = N-row launches."""
++    raw = (os.environ.get("VLLM_QSA_NVFP4_SW_STAGING_ATTN_ROWS", "") or "gather").strip()
++    if raw.lower() in ("gather", "exact"):
++        return nvfp4_scratch_rows(prefill=True)
++    if raw.lower() == "oneshot":
++        return 0
++    try:
++        rows = int(raw)
++    except ValueError:
++        rows = -1
++    if rows < 0:
++        raise ValueError(
++            "VLLM_QSA_NVFP4_SW_STAGING_ATTN_ROWS must be a non-negative "
++            f"integer, 'gather', 'exact' or 'oneshot', got {raw!r}"
++        )
++    return rows
++
++
++def nvfp4_staging_prealloc() -> bool:
++    """VLLM_QSA_NVFP4_SW_STAGING_PREALLOC=1: also allocate the staging buffer
++    during vLLM's memory-profiling dummy run (so the KV-pool sizing counts it).
++    Default 0: allocate on the first prefill call, like the prefill scratch."""
++    raw = os.environ.get("VLLM_QSA_NVFP4_SW_STAGING_PREALLOC", "") or "0"
++    if raw not in ("0", "1"):
++        raise ValueError(
++            f"VLLM_QSA_NVFP4_SW_STAGING_PREALLOC must be 0 or 1, got {raw!r}"
++        )
++    return raw == "1"
++
++
++def nvfp4_global_scales() -> tuple[float, float]:
++    return (
++        float(os.environ.get("VLLM_QSA_NVFP4_SW_KSCALE", "1.0")),
++        float(os.environ.get("VLLM_QSA_NVFP4_SW_VSCALE", "1.0")),
++    )
++
++
++@triton.jit
++def _qsa_nvfp4_write_kernel(
++    k_ptr,
++    v_ptr,
++    slot_ptr,
++    cache_ptr,
++    stride_k_token,
++    stride_k_head,
++    stride_v_token,
++    stride_v_head,
++    stride_cache_block,
++    stride_cache_slot,
++    stride_cache_token,
++    k_inv_gscale,
++    v_inv_gscale,
++    num_cache_blocks,
++    PAGE_SIZE: tl.constexpr,
++    NUM_KV_HEADS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++):
++    # One program per (token, kv head, K-or-V). Pad / negative slots and slots
++    # beyond the allocated blocks are skipped (graph padding, async-sched pads).
++    token = tl.program_id(0)
++    head = tl.program_id(1)
++    which = tl.program_id(2)
++    slot = tl.load(slot_ptr + token).to(tl.int64)
++    page = slot // PAGE_SIZE
++    offset = slot % PAGE_SIZE
++    if slot < 0:
++        return
++    if page >= num_cache_blocks:
++        return
++    GROUPS: tl.constexpr = HEAD_DIM // 16
++    groups = tl.arange(0, GROUPS)[:, None]
++    pairs = tl.arange(0, 8)[None, :]
++    even = groups * 16 + 2 * pairs
++    odd = even + 1
++    if which == 0:
++        src = k_ptr + token.to(tl.int64) * stride_k_token + head * stride_k_head
++        inv_g = k_inv_gscale
++    else:
++        src = v_ptr + token.to(tl.int64) * stride_v_token + head * stride_v_head
++        inv_g = v_inv_gscale
++    xe = tl.load(src + even).to(tl.float32) * inv_g
++    xo = tl.load(src + odd).to(tl.float32) * inv_g
++    amax = tl.max(tl.maximum(tl.abs(xe), tl.abs(xo)), axis=1)
++    scale_raw = tl.minimum(amax * 0.1666666716337204, 448.0)
++    scale8 = scale_raw.to(tl.float8e4nv)
++    scale = scale8.to(tl.float32)
++    safe = tl.where(scale > 0.0, scale, 1.0)[:, None]
++    # Tie-exact rounding: compare |x| with the E2M1 midpoints scaled by the
++    # block scale (one fp32 multiply per threshold, identical in the CPU
++    # reference) instead of dividing x by the scale (Triton fp32 '/' is not
++    # IEEE-exact, which flipped ties). Onto {0,.5,1,1.5,2,3,4,6}: midpoints
++    # 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0; ties go to the even code
++    # (strict > for 0.25/1.25/2.5/5.0, >= for 0.75/1.75/3.5); saturates at 6.
++    ae = tl.abs(xe)
++    ao = tl.abs(xo)
++    ce = (
++        (ae > 0.25 * safe).to(tl.int32)
++        + (ae >= 0.75 * safe).to(tl.int32)
++        + (ae > 1.25 * safe).to(tl.int32)
++        + (ae >= 1.75 * safe).to(tl.int32)
++        + (ae > 2.5 * safe).to(tl.int32)
++        + (ae >= 3.5 * safe).to(tl.int32)
++        + (ae > 5.0 * safe).to(tl.int32)
++    )
++    co = (
++        (ao > 0.25 * safe).to(tl.int32)
++        + (ao >= 0.75 * safe).to(tl.int32)
++        + (ao > 1.25 * safe).to(tl.int32)
++        + (ao >= 1.75 * safe).to(tl.int32)
++        + (ao > 2.5 * safe).to(tl.int32)
++        + (ao >= 3.5 * safe).to(tl.int32)
++        + (ao > 5.0 * safe).to(tl.int32)
++    )
++    ce = ce | ((xe < 0.0).to(tl.int32) << 3)
++    co = co | ((xo < 0.0).to(tl.int32) << 3)
++    packed = (ce | (co << 4)).to(tl.uint8)
++    row = (
++        cache_ptr
++        + page * stride_cache_block
++        + offset * stride_cache_token
++        + (which * NUM_KV_HEADS + head) * stride_cache_slot
++    )
++    tl.store(row + groups * 8 + pairs, packed)
++    tl.store(
++        row + HEAD_DIM // 2 + tl.arange(0, GROUPS),
++        scale8.to(tl.uint8, bitcast=True),
++    )
++
++
++def qsa_nvfp4_write(
++    key: torch.Tensor,
++    value: torch.Tensor,
++    slot_mapping: torch.Tensor,
++    cache: torch.Tensor,
++    k_gscale: float = 1.0,
++    v_gscale: float = 1.0,
++) -> None:
++    """Quantize ``key``/``value`` ``[T, H, D]`` into the packed layer cache.
++
++    ``cache`` is the ``[B, 2H, N, 144]`` uint8 layer view; ``slot_mapping``
++    ``[>=T]`` holds ``block * N + offset`` (negative = skip). Only
++    ``slot_mapping.numel()`` rows are written (padding-safe).
++    """
++    num_tokens = slot_mapping.shape[0]
++    if num_tokens == 0:
++        return
++    num_kv_heads = cache.shape[1] // 2
++    head_dim = key.shape[-1]
++    assert cache.dtype == torch.uint8 and cache.shape[3] == nvfp4_row_bytes(head_dim)
++    assert key.shape[1] == value.shape[1] == num_kv_heads
++    assert key.stride(2) == 1 and value.stride(2) == 1 and cache.stride(3) == 1
++    assert head_dim % 16 == 0 and (head_dim // 16) & (head_dim // 16 - 1) == 0
++    _qsa_nvfp4_write_kernel[(num_tokens, num_kv_heads, 2)](
++        key,
++        value,
++        slot_mapping,
++        cache,
++        key.stride(0),
++        key.stride(1),
++        value.stride(0),
++        value.stride(1),
++        cache.stride(0),
++        cache.stride(1),
++        cache.stride(2),
++        1.0 / k_gscale,
++        1.0 / v_gscale,
++        cache.shape[0],
++        PAGE_SIZE=cache.shape[2],
++        NUM_KV_HEADS=num_kv_heads,
++        HEAD_DIM=head_dim,
++        num_warps=1,
++    )
++
++
++@triton.jit
++def _qsa_nvfp4_gather_kernel(
++    cache_ptr,
++    block_table_ptr,
++    token_to_req_ptr,
++    indices_ptr,
++    scratch_ptr,
++    local_indices_ptr,
++    stride_cache_block,
++    stride_cache_slot,
++    stride_cache_token,
++    stride_table_req,
++    stride_indices_row,
++    stride_local_row,
++    stride_scratch_row,
++    stride_scratch_token,
++    stride_scratch_head,
++    k_gscale,
++    v_gscale,
++    num_cache_blocks,
++    num_requests,
++    TOPK: tl.constexpr,
++    PAGE_SIZE: tl.constexpr,
++    PAGE_TABLE_WIDTH: tl.constexpr,
++    NUM_KV_HEADS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    BLOCK_C: tl.constexpr,
++    CLAMP_FP8: tl.constexpr,
++):
++    # Same row selection and validity as _qsa_sparse_paged_gqa_splitk_kernel
++    # (including: no ``cols < count`` test, the count only bounds its tile
++    # loop), so the identity-remapped selection is exactly the original one.
++    row = tl.program_id(0).to(tl.int64)
++    cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
++    request = tl.load(token_to_req_ptr + row)
++    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
++    count = tl.minimum(tl.load(indices_ptr + row * stride_indices_row + TOPK), TOPK)
++    token = tl.load(
++        indices_ptr + row * stride_indices_row + cols,
++        mask=cols < TOPK,
++        other=-1,
++    )
++    safe_token = tl.maximum(token, 0)
++    logical_page = safe_token // PAGE_SIZE
++    page_offset = safe_token % PAGE_SIZE
++    valid = (
++        (request >= 0)
++        & (request < num_requests)
++        & (token >= 0)
++        & (logical_page < PAGE_TABLE_WIDTH)
++    )
++    physical_page = tl.load(
++        block_table_ptr
++        + safe_request * stride_table_req
++        + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
++        mask=valid,
++        other=-1,
++    )
++    valid = valid & (physical_page >= 0) & (physical_page < num_cache_blocks)
++    safe_page = tl.maximum(physical_page, 0).to(tl.int64)
++    # Identity-remapped selection for the attention kernel: column c of this
++    # row lives at scratch position c; invalid columns become -1 (masked).
++    tl.store(
++        local_indices_ptr + row * stride_local_row + cols,
++        tl.where(valid, cols, -1),
++        mask=cols < TOPK,
++    )
++    if tl.program_id(1) == 0:
++        tl.store(local_indices_ptr + row * stride_local_row + TOPK, count)
++
++    dims = tl.arange(0, HEAD_DIM)
++    for head in tl.static_range(NUM_KV_HEADS):
++        for which in tl.static_range(2):
++            base = (
++                cache_ptr
++                + safe_page[:, None] * stride_cache_block
++                + page_offset[:, None] * stride_cache_token
++                + (which * NUM_KV_HEADS + head) * stride_cache_slot
++            )
++            byte = tl.load(base + (dims // 2)[None, :], mask=valid[:, None], other=0)
++            nib = tl.where((dims[None, :] & 1) == 0, byte & 0x0F, (byte >> 4) & 0x0F)
++            sbyte = tl.load(
++                base + HEAD_DIM // 2 + (dims // 16)[None, :],
++                mask=valid[:, None],
++                other=0,
++            )
++            block_scale = sbyte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
++            m = (nib & 7).to(tl.float32)
++            mag = tl.where(m < 4.0, 0.5 * m, tl.where(m < 6.0, m - 2.0, 2.0 * m - 8.0))
++            val = tl.where((nib & 8) != 0, -mag, mag) * block_scale
++            if which == 0:
++                val = val * k_gscale
++            else:
++                val = val * v_gscale
++            if CLAMP_FP8:
++                # FP8 scratch saturates instead of producing NaN. BF16 scratch
++                # must NOT clamp: the direct reader does not, and values up to
++                # 6 x 448 x gscale are representable.
++                val = tl.minimum(tl.maximum(val, -448.0), 448.0)
++            dst = (
++                scratch_ptr
++                + row * stride_scratch_row
++                + cols[:, None] * stride_scratch_token
++                + head * stride_scratch_head
++                + which * HEAD_DIM
++                + dims[None, :]
++            )
++            tl.store(
++                dst,
++                val.to(scratch_ptr.dtype.element_ty),
++                mask=valid[:, None],
++            )
++
++
++class QSANvfp4Scratch:
++    """Per-device scratch shared by every QSA layer (layers run sequentially).
++
++    ``scratch[r, c, h, :D]`` is K and ``[..., D:]`` is V of the c-th selected
++    token of query row r, i.e. the same ``[B, N, H, 2D]`` per-layer view the
++    attention kernel already slices for the real cache (pages = rows).
++    """
++
++    def __init__(
++        self,
++        rows: int,
++        selection_width: int,
++        num_kv_heads: int,
++        head_dim: int,
++        dtype: torch.dtype,
++        device: torch.device,
++    ) -> None:
++        self.rows = rows
++        self.selection_width = selection_width
++        self.page = triton.cdiv(selection_width, 16) * 16
++        self.num_kv_heads = num_kv_heads
++        self.head_dim = head_dim
++        self.dtype = dtype
++        self.buffer = torch.zeros(
++            (rows, self.page, num_kv_heads, 2 * head_dim), dtype=dtype, device=device
++        )
++        self.local_indices = torch.full(
++            (rows, selection_width + 1), -1, dtype=torch.int32, device=device
++        )
++        self.identity = torch.arange(rows, dtype=torch.int32, device=device)
++        self.block_table = self.identity.view(rows, 1)
++
++    @property
++    def nbytes(self) -> int:
++        return (
++            self.buffer.numel() * self.buffer.element_size()
++            + self.local_indices.numel() * 4
++            + self.identity.numel() * 4
++        )
++
++    def kv(self) -> tuple[torch.Tensor, torch.Tensor]:
++        k, v = self.buffer.split(self.head_dim, dim=-1)
++        return k, v
++
++
++def qsa_nvfp4_gather(
++    cache: torch.Tensor,
++    block_table: torch.Tensor,
++    token_to_req: torch.Tensor,
++    indices: torch.Tensor,
++    scratch: QSANvfp4Scratch,
++    k_gscale: float = 1.0,
++    v_gscale: float = 1.0,
++) -> None:
++    """Gather + unpack the selected rows of ``indices.shape[0] <= scratch.rows``
++    query rows into ``scratch`` (and write ``scratch.local_indices``)."""
++    rows = indices.shape[0]
++    if rows == 0:
++        return
++    assert rows <= scratch.rows
++    topk = scratch.selection_width
++    assert indices.shape[1] == topk + 1 and indices.stride(1) == 1
++    assert indices.dtype == block_table.dtype == token_to_req.dtype == torch.int32
++    block_c = 16
++    _qsa_nvfp4_gather_kernel[(rows, triton.cdiv(topk, block_c))](
++        cache,
++        block_table,
++        token_to_req,
++        indices,
++        scratch.buffer,
++        scratch.local_indices,
++        cache.stride(0),
++        cache.stride(1),
++        cache.stride(2),
++        block_table.stride(0),
++        indices.stride(0),
++        scratch.local_indices.stride(0),
++        scratch.buffer.stride(0),
++        scratch.buffer.stride(1),
++        scratch.buffer.stride(2),
++        k_gscale,
++        v_gscale,
++        cache.shape[0],
++        block_table.shape[0],
++        TOPK=topk,
++        PAGE_SIZE=cache.shape[2],
++        PAGE_TABLE_WIDTH=block_table.shape[1],
++        NUM_KV_HEADS=scratch.num_kv_heads,
++        HEAD_DIM=scratch.head_dim,
++        BLOCK_C=block_c,
++        CLAMP_FP8=scratch.dtype == torch.float8_e4m3fn,
++        num_warps=4,
++    )
++
++
++# ---------------------------------------------------------------------------
++# Prefill staging (VLLM_QSA_NVFP4_SW_PREFILL=staging)
++#
++# Gather costs ~(288 B read + 512 B write + 512 B re-read) per SELECTED row,
++# and a prefill chunk selects ~2051 rows for each of its ~1000 query rows even
++# though neighbouring rows select (almost) the same tokens. Staging pays
++# (288 B read + 512 B write) once per CONTEXT token instead, and the stock FP8
++# kernel then re-reads the staged pages through L2 exactly like the stock FP8
++# cache. Pipeline per layer call, all on device (no host sync on the normal
++# path, CUDA-graph agnostic because prefill is never captured):
++#
++#   pages/base (torch)  pages_r = min(cdiv(seq_len_r, N), W), base = excl. cumsum
++#   plan kernel         remap[r, p] = base_r + p; stage_src[base_r + p] = phys
++#   dequant kernel      staging page s <- dequant(cache page stage_src[s])
++#   stock kernel        qsa_sparse_paged_attention(q, staged K, staged V,
++#                       ORIGINAL indices, remap, token_to_req)
++#
++# The dequant kernel repeats the gather kernel's arithmetic line by line
++# (same nibble decode, block scale, global scale, +-448 clamp for FP8 and the
++# same fp32 -> e4m3 conversion), so a staged row is byte-identical to the
++# gather scratch row of the same token.
++# ---------------------------------------------------------------------------
++STAGING_BLOCK_T = 16
++
++
++@triton.jit(do_not_specialize=["first_req", "num_pages"])
++def _qsa_nvfp4_stage_plan_kernel(
++    table_ptr,
++    pages_ptr,
++    base_ptr,
++    remap_ptr,
++    stage_src_ptr,
++    first_req,
++    stride_table_req,
++    stride_remap_req,
++    num_cache_blocks,
++    num_pages,
++    W: tl.constexpr,
++    W_PAD: tl.constexpr,
++):
++    # One program per staged request ``first_req + program_id(0)``: logical
++    # page p (< pages[i]) of that request lives in staging page base[i] + p.
++    # remap / stage_src arrive pre-filled with -1. A page is left unmapped (-1)
++    # when the original table entry is invalid -- the same condition under
++    # which the gather path masks the row -- so both paths agree on validity.
++    i = tl.program_id(0)
++    req = (first_req + i).to(tl.int64)
++    n = tl.load(pages_ptr + i)
++    base = tl.load(base_ptr + i)
++    p = tl.arange(0, W_PAD)
++    in_range = (p < n) & (p < W)
++    phys = tl.load(table_ptr + req * stride_table_req + p, mask=in_range, other=-1)
++    dst = base + p
++    ok = in_range & (phys >= 0) & (phys < num_cache_blocks) & (dst < num_pages)
++    tl.store(remap_ptr + req * stride_remap_req + p, dst, mask=ok)
++    tl.store(stage_src_ptr + dst, phys, mask=ok)
++
++
++@triton.jit
++def _qsa_nvfp4_stage_dequant_kernel(
++    cache_ptr,
++    stage_src_ptr,
++    stage_ptr,
++    stride_cache_block,
++    stride_cache_slot,
++    stride_cache_token,
++    stride_stage_page,
++    stride_stage_token,
++    stride_stage_head,
++    k_gscale,
++    v_gscale,
++    PAGE_SIZE: tl.constexpr,
++    NUM_KV_HEADS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    BLOCK_T: tl.constexpr,
++    CLAMP_FP8: tl.constexpr,
++):
++    # Program (s, tb): tokens [tb*BLOCK_T, +BLOCK_T) of staging page s, copied
++    # from cache page stage_src[s] (-1 = unused slot). Whole pages are staged,
++    # including the slots past a request's length, so every row the gather path
++    # could read from a page is also available here.
++    s = tl.program_id(0)
++    src = tl.load(stage_src_ptr + s)
++    if src < 0:
++        return
++    tokens = tl.program_id(1) * BLOCK_T + tl.arange(0, BLOCK_T)
++    valid = tokens < PAGE_SIZE
++    safe_page = src.to(tl.int64)
++    dst_page = s.to(tl.int64)
++    dims = tl.arange(0, HEAD_DIM)
++    for head in tl.static_range(NUM_KV_HEADS):
++        for which in tl.static_range(2):
++            base = (
++                cache_ptr
++                + safe_page * stride_cache_block
++                + tokens[:, None] * stride_cache_token
++                + (which * NUM_KV_HEADS + head) * stride_cache_slot
++            )
++            byte = tl.load(base + (dims // 2)[None, :], mask=valid[:, None], other=0)
++            nib = tl.where((dims[None, :] & 1) == 0, byte & 0x0F, (byte >> 4) & 0x0F)
++            sbyte = tl.load(
++                base + HEAD_DIM // 2 + (dims // 16)[None, :],
++                mask=valid[:, None],
++                other=0,
++            )
++            block_scale = sbyte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
++            m = (nib & 7).to(tl.float32)
++            mag = tl.where(m < 4.0, 0.5 * m, tl.where(m < 6.0, m - 2.0, 2.0 * m - 8.0))
++            val = tl.where((nib & 8) != 0, -mag, mag) * block_scale
++            if which == 0:
++                val = val * k_gscale
++            else:
++                val = val * v_gscale
++            if CLAMP_FP8:
++                # same saturation as the gather path (FP8 only; BF16 staging,
++                # like the BF16 scratch, must not clamp)
++                val = tl.minimum(tl.maximum(val, -448.0), 448.0)
++            dst = (
++                stage_ptr
++                + dst_page * stride_stage_page
++                + tokens[:, None] * stride_stage_token
++                + head * stride_stage_head
++                + which * HEAD_DIM
++                + dims[None, :]
++            )
++            tl.store(
++                dst,
++                val.to(stage_ptr.dtype.element_ty),
++                mask=valid[:, None],
++            )
++
++
++def _alloc_zeros(shape: tuple[int, ...], dtype: torch.dtype, device) -> torch.Tensor:
++    # single allocation point, so tests can simulate an out-of-memory failure
++    return torch.zeros(shape, dtype=dtype, device=device)
++
++
++class QSANvfp4Staging:
++    """Paged staging buffer ``[capacity_pages, N, H, 2D]`` shared by all QSA
++    layers of a model (layers run sequentially on one stream).
++
++    The K half (``[..., :D]``) and V half (``[..., D:]``) are the views the
++    stock sparse kernel takes as ``k_cache`` / ``v_cache``; the page size ``N``
++    equals the real cache's, so the original logical token indices still
++    decompose into (logical page, offset) and only the block table is remapped.
++    ``stage_src[s]`` is the physical cache page staged into page ``s`` this call
++    (-1 = unused).
++    """
++
++    def __init__(
++        self,
++        capacity_pages: int,
++        page_size: int,
++        num_kv_heads: int,
++        head_dim: int,
++        dtype: torch.dtype,
++        device: torch.device,
++    ) -> None:
++        if capacity_pages < 1:
++            raise ValueError("staging needs room for at least one page")
++        self.capacity_pages = capacity_pages
++        self.page_size = page_size
++        self.num_kv_heads = num_kv_heads
++        self.head_dim = head_dim
++        self.dtype = dtype
++        self.buffer = _alloc_zeros(
++            (capacity_pages, page_size, num_kv_heads, 2 * head_dim), dtype, device
++        )
++        self.stage_src = torch.full(
++            (capacity_pages,), -1, dtype=torch.int32, device=device
++        )
++        self.stats = {"staged": 0, "fallback": 0, "sync_checks": 0}
++        self._logged: set[str] = set()
++
++    @staticmethod
++    def page_nbytes(
++        page_size: int, num_kv_heads: int, head_dim: int, dtype: torch.dtype
++    ) -> int:
++        itemsize = torch.empty((), dtype=dtype).element_size()
++        return page_size * num_kv_heads * 2 * head_dim * itemsize
++
++    @staticmethod
++    def capacity_for_mb(
++        mb: float,
++        page_size: int,
++        num_kv_heads: int,
++        head_dim: int,
++        dtype: torch.dtype,
++    ) -> int:
++        budget = int(math.floor(mb * (1 << 20) + 1e-3))
++        return budget // QSANvfp4Staging.page_nbytes(
++            page_size, num_kv_heads, head_dim, dtype
++        )
++
++    @property
++    def nbytes(self) -> int:
++        return (
++            self.buffer.numel() * self.buffer.element_size()
++            + self.stage_src.numel() * 4
++        )
++
++    def kv(self) -> tuple[torch.Tensor, torch.Tensor]:
++        k, v = self.buffer.split(self.head_dim, dim=-1)
++        return k, v
++
++    def log_once(self, key: str, message: str, *args) -> None:
++        if key not in self._logged:
++            self._logged.add(key)
++            logger.warning(message, *args)
++
++
++def _cdiv(a: int, b: int) -> int:
++    return -(-a // b)
++
++
++def qsa_nvfp4_staging_fit(
++    staging: QSANvfp4Staging,
++    block_table: torch.Tensor,
++    seq_lens: torch.Tensor,
++    *,
++    first_req: int = 0,
++    num_reqs: int | None = None,
++    max_seq_len: int | None = None,
++) -> int | None:
++    """Staging pages a prefill call over requests ``[first_req, num_reqs)``
++    needs, as an upper bound that sizes the dequant grid -- or ``None`` when
++    they do not fit ``staging``.
++
++    No host sync on the normal path: the bound is (staged requests) x
++    cdiv(max_seq_len, N), all host integers from the attention metadata. Only
++    when that bound exceeds the capacity are the real lengths read back (one
++    small D2H copy), so a long decode request elsewhere in the batch cannot
++    force a needless fallback.
++    """
++    rows_all, width = block_table.shape
++    n_req = min(
++        rows_all, seq_lens.shape[0], rows_all if num_reqs is None else int(num_reqs)
++    )
++    staged = n_req - first_req
++    if staged <= 0:
++        return 0
++    page = staging.page_size
++    per_req = (
++        width
++        if max_seq_len is None
++        else min(width, _cdiv(max(int(max_seq_len), 0), page))
++    )
++    bound = staged * per_req
++    if bound <= staging.capacity_pages:
++        return bound
++    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
++        return None  # never sync inside a CUDA-graph capture: use the gather path
++    staging.stats["sync_checks"] += 1
++    lens = seq_lens[first_req:n_req].tolist()
++    need = sum(min(width, _cdiv(max(int(n), 0), page)) for n in lens)
++    return need if need <= staging.capacity_pages else None
++
++
++def qsa_nvfp4_stage_pages(
++    cache: torch.Tensor,
++    block_table: torch.Tensor,
++    seq_lens: torch.Tensor,
++    staging: QSANvfp4Staging,
++    *,
++    first_req: int = 0,
++    num_reqs: int | None = None,
++    grid_pages: int,
++    k_gscale: float = 1.0,
++    v_gscale: float = 1.0,
++) -> torch.Tensor:
++    """Dequantize every page of requests ``[first_req, num_reqs)`` (all pages up
++    to ``cdiv(seq_len, N)``) into ``staging`` and return the remapped block
++    table ``[block_table.shape[0], W]`` int32 that points into it (-1 =
++    unmapped: other requests, pages past the length, invalid table entries).
++
++    ``grid_pages`` (from ``qsa_nvfp4_staging_fit``) is an upper bound on the
++    pages used; pages beyond it are left unmapped rather than stale.
++    """
++    rows_all, width = block_table.shape
++    page = staging.page_size
++    assert cache.dtype == torch.uint8 and cache.stride(3) == 1
++    assert cache.shape[1] == 2 * staging.num_kv_heads and cache.shape[2] == page
++    assert cache.shape[3] == nvfp4_row_bytes(staging.head_dim)
++    assert block_table.dtype == torch.int32 and block_table.stride(1) == 1
++    assert grid_pages <= staging.capacity_pages
++    remap = torch.full((rows_all, width), -1, dtype=torch.int32, device=block_table.device)
++    n_req = min(
++        rows_all, seq_lens.shape[0], rows_all if num_reqs is None else int(num_reqs)
++    )
++    staged = n_req - first_req
++    if staged <= 0 or grid_pages <= 0:
++        return remap
++    lens = seq_lens[first_req:n_req].to(torch.int64)
++    pages = torch.clamp((lens + (page - 1)) // page, 0, width).to(torch.int32)
++    base = torch.cumsum(pages, 0, dtype=torch.int32) - pages
++    staging.stage_src.fill_(-1)  # whole array: no mapping survives from an earlier call
++    _qsa_nvfp4_stage_plan_kernel[(staged,)](
++        block_table,
++        pages,
++        base,
++        remap,
++        staging.stage_src,
++        first_req,
++        block_table.stride(0),
++        remap.stride(0),
++        cache.shape[0],
++        grid_pages,
++        W=width,
++        W_PAD=triton.next_power_of_2(width),
++        num_warps=1,
++    )
++    _qsa_nvfp4_stage_dequant_kernel[(grid_pages, triton.cdiv(page, STAGING_BLOCK_T))](
++        cache,
++        staging.stage_src,
++        staging.buffer,
++        cache.stride(0),
++        cache.stride(1),
++        cache.stride(2),
++        staging.buffer.stride(0),
++        staging.buffer.stride(1),
++        staging.buffer.stride(2),
++        k_gscale,
++        v_gscale,
++        PAGE_SIZE=page,
++        NUM_KV_HEADS=staging.num_kv_heads,
++        HEAD_DIM=staging.head_dim,
++        BLOCK_T=STAGING_BLOCK_T,
++        CLAMP_FP8=staging.dtype == torch.float8_e4m3fn,
++        num_warps=4,
++    )
++    return remap
++
++
++def qsa_nvfp4_staged_attention(
++    q: torch.Tensor,
++    remap: torch.Tensor,
++    staging: QSANvfp4Staging,
++    logical_indices: torch.Tensor,
++    token_to_req: torch.Tensor,
++    use_prefill_config: bool,
++    out: torch.Tensor,
++    output_gate: torch.Tensor,
++    attn_rows: int = 0,
++) -> torch.Tensor:
++    """The stock sparse kernel over the staged pages with the ORIGINAL packed
++    selection (``logical_indices`` incl. the trailing count column) and the
++    remapped block table. ``attn_rows`` = 0 launches once for all rows (the
++    kernel configuration of the stock FP8 path); ``attn_rows`` = n launches
++    n-row slices -- with n = the gather path's row batch the per-slice
++    configuration, and hence every output bit, equals the gather path's."""
++    from .qsa import qsa_sparse_paged_attention
++
++    key_stage, value_stage = staging.kv()
++    is_fp8 = staging.dtype == torch.float8_e4m3fn
++    num_rows = q.shape[0]
++    step = num_rows if attn_rows <= 0 else attn_rows
++    for start in range(0, num_rows, max(step, 1)):
++        stop = min(start + step, num_rows)
++        qsa_sparse_paged_attention(
++            q[start:stop],
++            key_stage,
++            value_stage,
++            logical_indices[start:stop],
++            remap,
++            token_to_req[start:stop],
++            use_prefill_config,
++            out[start:stop],
++            k_scale=1.0 if is_fp8 else None,
++            v_scale=1.0 if is_fp8 else None,
++            output_gate=output_gate[start:stop],
++        )
++    return out
++
++
++class QSANvfp4Resources:
++    """Scratch / staging buffers of ONE model instance (no process globals).
++
++    Every QSA layer of a model shares one instance (found through the model's
++    ``static_forward_context``, see ``nvfp4_resources_for``), so layers, which
++    run sequentially, share one buffer set per (device, geometry), while two
++    models in one process -- or a model that is deleted and rebuilt -- never
++    see each other's buffers, and the memory is released with the model. Each
++    dict is keyed by the device first, so a model that spans devices keeps one
++    set per device.
++    """
++
++    def __init__(self) -> None:
++        self._scratch: dict[tuple, QSANvfp4Scratch] = {}
++        self._stage: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
++        self._staging: dict[tuple, QSANvfp4Staging | None] = {}
++
++    def scratch(
++        self,
++        device: torch.device,
++        selection_width: int,
++        heads: int,
++        dim: int,
++        prefill: bool = False,
++    ) -> QSANvfp4Scratch:
++        """Gather scratch: ``prefill=False`` the decode/verify one (32 rows),
++        ``prefill=True`` the separate larger prefill-row batch (128 rows)."""
++        key = (device, selection_width, heads, dim, prefill)
++        scratch = self._scratch.get(key)
++        if scratch is None:
++            scratch = QSANvfp4Scratch(
++                nvfp4_scratch_rows(prefill),
++                selection_width,
++                heads,
++                dim,
++                nvfp4_scratch_dtype(),
++                device,
++            )
++            self._scratch[key] = scratch
++        return scratch
++
++    def has_prefill_scratch(self) -> bool:
++        return any(key[-1] for key in self._scratch)
++
++    def stage(
++        self, device: torch.device, max_tokens: int, heads: int, dim: int
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        """BF16 K|V staging view ``[max_tokens, 1, H, 2D]`` + row ids for the
++        fused prepare kernel (unrelated to the FP8 page *staging* above)."""
++        key = (device, max_tokens, heads, dim)
++        stage = self._stage.get(key)
++        if stage is None:
++            stage = (
++                torch.empty(
++                    max_tokens, 1, heads, 2 * dim, dtype=torch.bfloat16, device=device
++                ),
++                torch.arange(max_tokens, dtype=torch.int64, device=device),
++            )
++            self._stage[key] = stage
++        return stage
++
++    def staging(
++        self,
++        device: torch.device,
++        page_size: int,
++        heads: int,
++        dim: int,
++        dtype: torch.dtype | None = None,
++        capacity_pages: int | None = None,
++    ) -> QSANvfp4Staging | None:
++        """The prefill staging buffer, allocated on first use (budget
++        VLLM_QSA_NVFP4_SW_STAGING_MB). ``None`` if the allocation failed: the
++        failure is logged once and callers use the gather path from then on."""
++        dtype = nvfp4_scratch_dtype() if dtype is None else dtype
++        key = (device, page_size, heads, dim, dtype)
++        if key in self._staging:
++            return self._staging[key]
++        if capacity_pages is None:
++            capacity_pages = nvfp4_staging_capacity_pages(
++                page_size, heads, dim, dtype
++            )
++        try:
++            staging = QSANvfp4Staging(
++                capacity_pages, page_size, heads, dim, dtype, device
++            )
++        except (RuntimeError, MemoryError) as exc:  # torch.OutOfMemoryError too
++            logger.warning(
++                "QSA NVFP4 staging: allocating %d pages (%.1f MiB) failed (%s); "
++                "prefill uses the gather path",
++                capacity_pages,
++                capacity_pages
++                * QSANvfp4Staging.page_nbytes(page_size, heads, dim, dtype)
++                / (1 << 20),
++                exc,
++            )
++            staging = None
++        else:
++            logger.info(
++                "QSA NVFP4 prefill staging: %d pages x %d tokens = %.1f MiB "
++                "(VLLM_QSA_NVFP4_SW_STAGING_MB=%s)",
++                capacity_pages,
++                page_size,
++                staging.nbytes / (1 << 20),
++                os.environ.get("VLLM_QSA_NVFP4_SW_STAGING_MB", "") or "default",
++            )
++        self._staging[key] = staging
++        return staging
++
++
++def nvfp4_staging_capacity_pages(
++    page_size: int, heads: int, dim: int, dtype: torch.dtype
++) -> int:
++    """Pages that fit VLLM_QSA_NVFP4_SW_STAGING_MB; a budget smaller than one
++    page is a configuration error (raised, so startup warmup reports it)."""
++    mb = nvfp4_staging_mb()
++    pages = QSANvfp4Staging.capacity_for_mb(mb, page_size, heads, dim, dtype)
++    if pages < 1:
++        raise ValueError(
++            f"VLLM_QSA_NVFP4_SW_STAGING_MB={mb:g} cannot hold one "
++            f"{QSANvfp4Staging.page_nbytes(page_size, heads, dim, dtype) / (1 << 20):.2f}"
++            " MiB staging page"
++        )
++    return pages
++
++
++def nvfp4_resources_for(static_context) -> QSANvfp4Resources:
++    """The resources shared by the QSA layers registered in ``static_context``
++    (the model's ``static_forward_context``): the first layer creates them and
++    stores them as ``layer.nvfp4_res``; later layers of the same model find
++    them there. Nothing is kept in module globals."""
++    for layer in static_context.values():
++        res = getattr(layer, "nvfp4_res", None)
++        if isinstance(res, QSANvfp4Resources):
++            return res
++    return QSANvfp4Resources()
++
++
++def nvfp4_scratch_for_call(
++    res: QSANvfp4Resources,
++    device: torch.device,
++    selection_width: int,
++    heads: int,
++    dim: int,
++    use_prefill_config: bool,
++) -> QSANvfp4Scratch | None:
++    """The gather scratch one forward call needs, allocating only that one.
++
++    None when decode rows read the packed cache directly (``DIRECT=all``).
++    Decode always has the small scratch; the separate 128-row prefill scratch
++    exists only when prefill rows really gather (``PREFILL=gather``): staging
++    and direct prefill never allocate it. In staging mode a chunk that does not
++    fit falls back to the decode scratch (already allocated, so the fallback
++    never allocates in the middle of serving)."""
++    if nvfp4_direct_mode() == "all":
++        return None
++    scratch = res.scratch(device, selection_width, heads, dim)
++    if use_prefill_config and nvfp4_prefill_mode() == "gather":
++        scratch = res.scratch(device, selection_width, heads, dim, prefill=True)
++    return scratch
++
++
++def qsa_nvfp4_direct_attention(
++    q: torch.Tensor,
++    cache: torch.Tensor,
++    logical_indices: torch.Tensor,
++    block_table: torch.Tensor,
++    token_to_req: torch.Tensor,
++    use_prefill_config: bool,
++    out: torch.Tensor,
++    output_gate: torch.Tensor,
++    k_gscale: float = 1.0,
++    v_gscale: float = 1.0,
++) -> torch.Tensor:
++    """Direct packed reader: the split-K kernel unpacks E2M1 + E4M3 block
++    scales in registers from the K (slots 0..H-1) / V (slots H..2H-1) views of
++    the packed cache. No scratch, no gather launch."""
++    from .qsa import qsa_sparse_paged_attention
++
++    heads = cache.shape[1] // 2
++    k_view = cache[:, :heads].transpose(1, 2)  # [B, N, H, 144]
++    v_view = cache[:, heads:].transpose(1, 2)
++    return qsa_sparse_paged_attention(
++        q,
++        k_view,
++        v_view,
++        logical_indices,
++        block_table,
++        token_to_req,
++        use_prefill_config,
++        out,
++        k_scale=k_gscale,
++        v_scale=v_gscale,
++        output_gate=output_gate,
++        is_nvfp4=True,
++    )
++
++
++def qsa_nvfp4_sparse_attention(
++    q: torch.Tensor,
++    cache: torch.Tensor,
++    logical_indices: torch.Tensor,
++    block_table: torch.Tensor,
++    token_to_req: torch.Tensor,
++    use_prefill_config: bool,
++    out: torch.Tensor,
++    output_gate: torch.Tensor,
++    scratch: QSANvfp4Scratch | None,
++    k_gscale: float = 1.0,
++    v_gscale: float = 1.0,
++) -> torch.Tensor:
++    """Row-batched gather-and-dequant followed by the unchanged sparse kernel.
++
++    Decode / verify (rows <= scratch.rows) is a single gather + attention.
++    Prefill chunks loop over ``scratch.rows``-row slices, so scratch memory is
++    bounded regardless of the chunk size. Everything is device side (no host
++    sync), so it is CUDA-graph safe for a fixed row count.
++    """
++    from .qsa import qsa_sparse_paged_attention
++
++    if nvfp4_use_direct(use_prefill_config) or scratch is None:
++        return qsa_nvfp4_direct_attention(
++            q, cache, logical_indices, block_table, token_to_req,
++            use_prefill_config, out, output_gate, k_gscale, v_gscale,
++        )
++    num_rows = q.shape[0]
++    key_scratch, value_scratch = scratch.kv()
++    is_fp8 = scratch.dtype == torch.float8_e4m3fn
++    for start in range(0, num_rows, scratch.rows):
++        stop = min(start + scratch.rows, num_rows)
++        n = stop - start
++        qsa_nvfp4_gather(
++            cache,
++            block_table,
++            token_to_req[start:stop],
++            logical_indices[start:stop],
++            scratch,
++            k_gscale,
++            v_gscale,
++        )
++        qsa_sparse_paged_attention(
++            q[start:stop],
++            key_scratch,
++            value_scratch,
++            scratch.local_indices[:n],
++            scratch.block_table,
++            scratch.identity[:n],
++            use_prefill_config,
++            out[start:stop],
++            k_scale=1.0 if is_fp8 else None,
++            v_scale=1.0 if is_fp8 else None,
++            output_gate=output_gate[start:stop],
++        )
++    return out
++
++
++def qsa_nvfp4_prefill_attention(
++    q: torch.Tensor,
++    cache: torch.Tensor,
++    logical_indices: torch.Tensor,
++    block_table: torch.Tensor,
++    token_to_req: torch.Tensor,
++    seq_lens: torch.Tensor,
++    out: torch.Tensor,
++    output_gate: torch.Tensor,
++    scratch: QSANvfp4Scratch | None,
++    staging: QSANvfp4Staging | None,
++    k_gscale: float = 1.0,
++    v_gscale: float = 1.0,
++    *,
++    num_decodes: int = 0,
++    num_decode_tokens: int = 0,
++    num_reqs: int | None = None,
++    max_seq_len: int | None = None,
++    attn_rows: int | None = None,
++    use_prefill_config: bool = True,
++) -> str:
++    """Prefill/chunk attention with page staging. Returns ``"staged"`` or
++    ``"gather"`` (this call used the gather path).
++
++    The batch is ordered decodes first (vLLM reorders it, and
++    ``num_decode_tokens`` rows belong to the first ``num_decodes`` requests):
++    those rows are few and each reads only its own ~2051 rows, so they stay on
++    the gather path with the small decode scratch -- staging a decode
++    request's whole context would cost far more than it saves. Rows
++    ``[num_decode_tokens:]`` (the prefill/chunk requests) are staged.
++
++    If the staged requests need more pages than ``staging`` holds (or staging
++    could not be allocated) the WHOLE call uses the gather path with
++    ``scratch`` (the decode scratch, so nothing is allocated mid-serving) and
++    the fallback is logged once.
++
++    ``attn_rows`` (default: VLLM_QSA_NVFP4_SW_STAGING_ATTN_ROWS, i.e. the gather
++    path's row batch) sets the rows per attention launch, see
++    ``nvfp4_staging_attn_rows``.
++    """
++    if attn_rows is None:
++        attn_rows = nvfp4_staging_attn_rows()
++    num_rows = q.shape[0]
++    split = max(0, min(int(num_decode_tokens), num_rows))
++    # requests [0, num_decodes) are decode-class even if some were scheduled 0 rows
++    # this step (num_decode_tokens does not count them): never stage their contexts
++    first_req = max(int(num_decodes), 0)
++
++    def gather(lo: int, hi: int) -> None:
++        qsa_nvfp4_sparse_attention(
++            q[lo:hi],
++            cache,
++            logical_indices[lo:hi],
++            block_table,
++            token_to_req[lo:hi],
++            use_prefill_config,
++            out[lo:hi],
++            output_gate[lo:hi],
++            scratch,
++            k_gscale,
++            v_gscale,
++        )
++
++    if num_rows == split:  # nothing but decode rows
++        if split:
++            gather(0, split)
++        return "gather"
++    grid_pages = None
++    if staging is not None:
++        grid_pages = qsa_nvfp4_staging_fit(
++            staging,
++            block_table,
++            seq_lens,
++            first_req=first_req,
++            num_reqs=num_reqs,
++            max_seq_len=max_seq_len,
++        )
++        if grid_pages is None:
++            staging.stats["fallback"] += 1
++            staging.log_once(
++                "overflow",
++                "QSA NVFP4 staging: a prefill chunk needs more than the %d "
++                "staging pages (%.0f MiB, VLLM_QSA_NVFP4_SW_STAGING_MB); using "
++                "the gather path for such chunks (logged once)",
++                staging.capacity_pages,
++                staging.buffer.numel() * staging.buffer.element_size() / (1 << 20),
++            )
++    if grid_pages is None:
++        gather(0, num_rows)
++        return "gather"
++    if split:
++        gather(0, split)
++    remap = qsa_nvfp4_stage_pages(
++        cache,
++        block_table,
++        seq_lens,
++        staging,
++        first_req=first_req,
++        num_reqs=num_reqs,
++        grid_pages=grid_pages,
++        k_gscale=k_gscale,
++        v_gscale=v_gscale,
++    )
++    qsa_nvfp4_staged_attention(
++        q[split:],
++        remap,
++        staging,
++        logical_indices[split:],
++        token_to_req[split:],
++        use_prefill_config,
++        out[split:],
++        output_gate[split:],
++        attn_rows,
++    )
++    staging.stats["staged"] += 1
++    return "staged"
++
++
++def warmup_qsa_nvfp4_staging(
++    cache: torch.Tensor, block_table: torch.Tensor, staging: QSANvfp4Staging
++) -> None:
++    """Compile the plan and dequant kernels with a one-page launch (stages
++    physical page ``block_table[0, 0]`` of request 0, a valid cache page).
++    Pass a small throw-away ``QSANvfp4Staging`` to avoid allocating the real
++    buffer at startup: the compiled kernels do not depend on its capacity."""
++    seq_lens = torch.ones(1, dtype=torch.int32, device=cache.device)
++    qsa_nvfp4_stage_pages(
++        cache,
++        block_table[:1],
++        seq_lens,
++        staging,
++        first_req=0,
++        grid_pages=1,
++    )
++
++
++def warmup_qsa_nvfp4(
++    cache: torch.Tensor,
++    block_table: torch.Tensor,
++    scratch: QSANvfp4Scratch | None,
++    num_query_heads: int | None = None,
++    selection_width: int | None = None,
++) -> None:
++    """Compile the writer, gather and direct-reader specializations with inert
++    inputs (all slots / indices invalid, so nothing is read or written)."""
++    device = cache.device
++    heads = cache.shape[1] // 2
++    head_dim = (cache.shape[3] * 16) // 9
++    key = torch.zeros((1, heads, head_dim), dtype=torch.bfloat16, device=device)
++    qsa_nvfp4_write(
++        key, key, torch.full((1,), -1, dtype=torch.int64, device=device), cache
++    )
++    if scratch is not None:
++        indices = torch.full(
++            (1, scratch.selection_width + 1), -1, dtype=torch.int32, device=device
++        )
++        indices[:, -1] = 0
++        qsa_nvfp4_gather(
++            cache, block_table, torch.zeros(1, dtype=torch.int32, device=device),
++            indices, scratch,
++        )
++    mode = nvfp4_direct_mode()
++    if mode == "off" or num_query_heads is None:
++        return
++    from .qsa import _select_config
++
++    flags = (True,) if mode == "prefill" else (False, True)
++    profiles = {}
++    for use_prefill in flags:
++        for rows in range(1, 8193):
++            prof = _select_config(rows, heads, use_prefill, selection_width, True)
++            profiles.setdefault((prof[0], prof[1], prof[2], prof[3], use_prefill), rows)
++    for (_, _, _, _, use_prefill), rows in sorted(profiles.items()):
++        q = torch.zeros((rows, num_query_heads, head_dim), dtype=torch.bfloat16, device=device)
++        idx = torch.full((rows, selection_width + 1), -1, dtype=torch.int32, device=device)
++        idx[:, -1] = 0
++        qsa_nvfp4_direct_attention(
++            q, cache, idx, block_table, torch.zeros(rows, dtype=torch.int32, device=device),
++            use_prefill, torch.empty_like(q), torch.zeros_like(q),
++        )
++
++
++__all__ = [
++    "NVFP4_PREFILL_MODES",
++    "QSANvfp4Resources",
++    "QSANvfp4Scratch",
++    "QSANvfp4Staging",
++    "nvfp4_direct_mode",
++    "nvfp4_global_scales",
++    "nvfp4_prefill_env",
++    "nvfp4_prefill_mode",
++    "nvfp4_resources_for",
++    "nvfp4_row_bytes",
++    "nvfp4_scratch_dtype",
++    "nvfp4_scratch_for_call",
++    "nvfp4_scratch_rows",
++    "nvfp4_staging_attn_rows",
++    "nvfp4_staging_capacity_pages",
++    "nvfp4_staging_mb",
++    "nvfp4_staging_prealloc",
++    "nvfp4_use_direct",
++    "qsa_nvfp4_direct_attention",
++    "qsa_nvfp4_gather",
++    "qsa_nvfp4_prefill_attention",
++    "qsa_nvfp4_sparse_attention",
++    "qsa_nvfp4_stage_pages",
++    "qsa_nvfp4_staged_attention",
++    "qsa_nvfp4_staging_fit",
++    "qsa_nvfp4_sw_enabled",
++    "qsa_nvfp4_write",
++    "warmup_qsa_nvfp4",
++    "warmup_qsa_nvfp4_staging",
++]
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
+index 9f0934d..a55610d 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -4,7 +4,9 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ from collections.abc import Callable, Iterable
++from dataclasses import replace
+ from typing import ClassVar, cast
+ 
+ import torch
+@@ -38,7 +40,9 @@ from vllm.model_executor.models.utils import (
+ from vllm.platforms import current_platform
+ from vllm.platforms.interface import DeviceCapability
+ from vllm.utils.torch_utils import (
++    get_dtype_size,
+     kv_cache_dtype_str_to_dtype,
++    nvfp4_kv_cache_full_dim,
+ )
+ from vllm.v1.attention.backend import (
+     AttentionBackend,
+@@ -54,6 +58,7 @@ from vllm.v1.attention.backends.flash_attn import (
+     FlashAttentionMetadataBuilder,
+ )
+ from vllm.v1.kv_cache_interface import (
++    AttentionSpec,
+     FullAttentionSpec,
+     KVCacheSpec,
+     get_kv_quant_mode,
+@@ -130,6 +135,29 @@ class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
+         return super().load_weights(remap_shards())
+ 
+ 
++# Software NVFP4 main KV (SM89-safe, Triton writer + gather-and-dequant reader).
++# Off unless VLLM_QSA_NVFP4_SW=1 *and* --kv-cache-dtype nvfp4 are both given.
++_QSA_NVFP4_SW = os.environ.get("VLLM_QSA_NVFP4_SW", "0") == "1"
++_QSA_MAIN_KV_DTYPES: tuple[str, ...] = (
++    ("auto", "bfloat16", "fp8", "fp8_e4m3")
++    + (("nvfp4",) if _QSA_NVFP4_SW else ())
++)
++
++
++def _nvfp4_attention_spec(spec: AttentionSpec) -> AttentionSpec:
++    """K and V in separate head slots of ``head_size // 2 + head_size // 16``
++    bytes (E2M1 data + E4M3 block scales) per token. Idempotent."""
++    if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
++        return spec
++    row = nvfp4_kv_cache_full_dim(spec.head_size)
++    assert row == nvfp4_kv_cache_full_dim(spec.head_size_v)
++    return replace(
++        spec,
++        num_head_slots=2 * spec.num_kv_heads,
++        state_content_bytes=row * get_dtype_size(spec.dtype),
++    )
++
++
+ def qsa_kv_cache_dtype(cache_config: CacheConfig, prefix: str) -> CacheDType:
+     """The layer's KV cache dtype, honoring ``--kv-cache-dtype-skip-layers``."""
+     if str(extract_layer_index(prefix)) in cache_config.kv_cache_dtype_skip_layers:
+@@ -151,12 +179,14 @@ class Qwen4ExpQSAFlashAttentionBackend(FlashAttentionBackend):
+     # with the layer's per-tensor scales and dequantized on load inside the QSA
+     # Triton kernel. flash-attn never runs over this cache, so its fp8 probe
+     # does not apply (see supports_kv_cache_dtype and the impl constructor).
+-    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
+-        "auto",
+-        "bfloat16",
+-        "fp8",
+-        "fp8_e4m3",
+-    ]
++    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = cast(
++        "list[CacheDType]", list(_QSA_MAIN_KV_DTYPES)
++    )
++
++    @classmethod
++    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
++        # Packed NVFP4 page geometry (no-op for bf16/fp8).
++        return _nvfp4_attention_spec(spec)
+ 
+     @classmethod
+     def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+@@ -233,7 +263,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
+         # the parent only uses it there, and do_kv_cache_update reads the
+         # attribute at call time.
+         real_kv_cache_dtype = kv_cache_dtype
+-        if kv_cache_dtype in ("fp8", "fp8_e4m3"):
++        if kv_cache_dtype in ("fp8", "fp8_e4m3", "nvfp4"):
+             kv_cache_dtype = "auto"
+         super().__init__(
+             num_heads,
+@@ -255,12 +285,29 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
+             raise NotImplementedError(
+                 "Qwen4Exp QSA does not support decode context parallelism"
+             )
+-        if self.kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3"):
++        if self.kv_cache_dtype not in _QSA_MAIN_KV_DTYPES:
+             raise NotImplementedError(
+                 "Qwen4Exp QSA requires a BF16 or FP8-e4m3 main KV cache"
+             )
++        self.kv_cache_nvfp4 = self.kv_cache_dtype == "nvfp4"
+         self.supports_quant_query_input = False
+ 
++    def do_kv_cache_update(
++        self,
++        layer: torch.nn.Module,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        kv_cache: torch.Tensor,
++        slot_mapping: torch.Tensor,
++    ) -> None:
++        if not self.kv_cache_nvfp4:
++            return super().do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
++        from .ops.qsa_nvfp4 import nvfp4_global_scales, qsa_nvfp4_write
++
++        k_gscale, v_gscale = nvfp4_global_scales()
++        qsa_nvfp4_write(key, value, slot_mapping, kv_cache, k_gscale, v_gscale)
++        return None
++
+     def forward_qsa(
+         self,
+         layer: torch.nn.Module,
+@@ -275,6 +322,9 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
+         output_gate: torch.Tensor,
+         output_scale: torch.Tensor | None = None,
+         output_block_scale: torch.Tensor | None = None,
++        num_decodes: int = 0,
++        num_decode_tokens: int = 0,
++        num_prefills: int | None = None,
+     ) -> torch.Tensor:
+         del key, value
+         if output_scale is not None or output_block_scale is not None:
+@@ -294,6 +344,83 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
+             raise RuntimeError("QSA owner did not provide its top-k buffer")
+         logical_indices = topk_buffer[:num_tokens]
+         token_to_req = token_to_req[:num_tokens]
++        if self.kv_cache_nvfp4:
++            # Gather only the selected rows, unpack into the FP8/BF16 scratch,
++            # run the unchanged sparse kernel over it (row-batched). Prefill
++            # chunks may instead stage whole pages (PREFILL=staging).
++            from .ops.qsa_nvfp4 import (
++                nvfp4_global_scales,
++                nvfp4_prefill_mode,
++                nvfp4_scratch_for_call,
++                qsa_nvfp4_prefill_attention,
++                qsa_nvfp4_sparse_attention,
++            )
++
++            k_gscale, v_gscale = nvfp4_global_scales()
++            # Buffers belong to the model (layer.nvfp4_res), not to the
++            # process. Only the scratch this call needs is allocated: the
++            # decode scratch always, the 128-row prefill scratch only when
++            # prefill rows gather. vLLM's memory-profiling run carries no
++            # attention metadata (_run_qsa returns early), so these are
++            # first allocated by the kernel warmup / the first prefill call,
++            # i.e. outside the KV-pool sizing (see _nvfp4_profile_touch).
++            res = layer.nvfp4_res
++            scratch = nvfp4_scratch_for_call(
++                res,
++                query.device,
++                logical_indices.shape[1] - 1,
++                self.num_kv_heads,
++                self.head_size,
++                use_prefill_config,
++            )
++            if (
++                use_prefill_config
++                and scratch is not None
++                and nvfp4_prefill_mode() == "staging"
++            ):
++                num_requests = num_decodes + (
++                    num_prefills
++                    if num_prefills is not None
++                    else attn_metadata.block_table.shape[0] - num_decodes
++                )
++                qsa_nvfp4_prefill_attention(
++                    query[:num_tokens],
++                    kv_cache,
++                    logical_indices,
++                    attn_metadata.block_table,
++                    token_to_req,
++                    attn_metadata.seq_lens,
++                    output[:num_tokens],
++                    output_gate[:num_tokens],
++                    scratch,
++                    res.staging(
++                        query.device,
++                        kv_cache.shape[2],
++                        self.num_kv_heads,
++                        self.head_size,
++                    ),
++                    k_gscale,
++                    v_gscale,
++                    num_decodes=num_decodes,
++                    num_decode_tokens=num_decode_tokens,
++                    num_reqs=num_requests,
++                    max_seq_len=attn_metadata.max_seq_len,
++                )
++                return output
++            qsa_nvfp4_sparse_attention(
++                query[:num_tokens],
++                kv_cache,
++                logical_indices,
++                attn_metadata.block_table,
++                token_to_req,
++                use_prefill_config,
++                output[:num_tokens],
++                output_gate[:num_tokens],
++                scratch,  # type: ignore[arg-type]
++                k_gscale,
++                v_gscale,
++            )
++            return output
+         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+         k_scale = v_scale = None
+         if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+@@ -353,12 +480,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             raise ValueError("Qwen4Exp QSA requires a paged KV cache")
+         if model_config.dtype != torch.bfloat16:
+             raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
+-        if cache_config.cache_dtype not in (
+-            "auto",
+-            "bfloat16",
+-            "fp8",
+-            "fp8_e4m3",
+-        ):
++        if cache_config.cache_dtype not in _QSA_MAIN_KV_DTYPES:
+             raise NotImplementedError(
+                 "Qwen4Exp QSA requires a BF16 or FP8-e4m3 main KV cache"
+             )
+@@ -458,6 +580,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         self.layer_name = f"{prefix}.attn"
+         self.attn_type = AttentionType.DECODER
+         self.kv_cache_dtype = qsa_kv_cache_dtype(cache_config, prefix)
++        self.kv_cache_nvfp4 = self.kv_cache_dtype == "nvfp4"
+         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
+             self.kv_cache_dtype, model_config
+         )
+@@ -523,6 +646,39 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         )
+ 
+         static_context = vllm_config.compilation_config.static_forward_context
++        if self.kv_cache_nvfp4:
++            from .ops.qsa_nvfp4 import (
++                nvfp4_prefill_mode,
++                nvfp4_resources_for,
++                nvfp4_staging_attn_rows,
++                nvfp4_staging_prealloc,
++            )
++
++            # Scratch / staging buffers are owned by the model: every QSA
++            # layer of this model shares one QSANvfp4Resources (found through
++            # the model's own static_forward_context), so layers (which run
++            # sequentially) share buffers while other models in the process
++            # never do and the memory dies with the model.
++            self.nvfp4_res = nvfp4_resources_for(static_context)
++            # block_size may still be unset while the layers are built; the
++            # profiling-run hook reads it from the (shared, mutable) config later
++            self._nvfp4_cache_config = cache_config
++            # Fail at model load, not at the first request, on a bad config.
++            nvfp4_prefill_mode()
++            nvfp4_staging_attn_rows()
++            nvfp4_staging_prealloc()
++            # Fused QSA prepare writes post-norm/RoPE K|V as BF16 into a
++            # one-token-per-page staging view (page size 1, slot = token row);
++            # the NVFP4 writer then packs it into the real cache. K and V are
++            # bit-identical to what the BF16 cache would have stored. One
++            # staging buffer is shared by all layers (they run sequentially).
++            self.nvfp4_stage, self.nvfp4_stage_rows = self.nvfp4_res.stage(
++                torch.get_default_device(),
++                max_tokens,
++                self.num_kv_heads,
++                self.head_dim,
++            )
++
+         if self.layer_name in static_context:
+             raise ValueError(f"Duplicate layer name: {self.layer_name}")
+         static_context[self.layer_name] = self
+@@ -541,15 +697,30 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         return self.attn_backend
+ 
+     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+-        return FullAttentionSpec(
+-            block_size=vllm_config.cache_config.block_size,
+-            num_kv_heads=self.num_kv_heads,
+-            head_size=self.head_dim,
+-            head_size_v=self.head_dim,
+-            dtype=self.kv_cache_torch_dtype,
+-            kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
++        return _nvfp4_attention_spec(
++            FullAttentionSpec(
++                block_size=vllm_config.cache_config.block_size,
++                num_kv_heads=self.num_kv_heads,
++                head_size=self.head_dim,
++                head_size_v=self.head_dim,
++                dtype=self.kv_cache_torch_dtype,
++                kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
++            )
+         )
+ 
++    def _nvfp4_profile_touch(self, device: torch.device) -> None:
++        """Dummy runs without attention metadata (vLLM's memory-profiling run
++        and the compile warmup runs) never reach forward_qsa. With
++        VLLM_QSA_NVFP4_SW_STAGING_PREALLOC=1 the prefill staging buffer is
++        allocated here instead, so the KV-pool sizing counts it."""
++        from .ops.qsa_nvfp4 import nvfp4_prefill_mode, nvfp4_staging_prealloc
++
++        block_size = self._nvfp4_cache_config.block_size
++        if block_size and nvfp4_prefill_mode() == "staging" and nvfp4_staging_prealloc():
++            self.nvfp4_res.staging(
++                device, block_size, self.num_kv_heads, self.head_dim
++            )
++
+     @eager_break_during_capture
+     def _run_qsa(
+         self,
+@@ -569,6 +740,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             metadata = metadata[0]
+         if not isinstance(metadata, dict):
+             output.zero_()
++            if self.kv_cache_nvfp4:
++                self._nvfp4_profile_touch(output.device)
+             return
+         main_metadata = cast(FlashAttentionMetadata, metadata[self.layer_name])
+         if self.kv_cache.numel() == 0:
+@@ -603,6 +776,20 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             )
+         else:
+             query, output_gate = main_outputs
++            if self.kv_cache_nvfp4:
++                from .ops.qsa_nvfp4 import nvfp4_global_scales, qsa_nvfp4_write
++
++                k_gscale, v_gscale = nvfp4_global_scales()
++                slots = main_metadata.slot_mapping[:num_tokens]
++                staged = self.nvfp4_stage[:num_tokens, 0]
++                qsa_nvfp4_write(
++                    staged[..., : self.head_dim],
++                    staged[..., self.head_dim :],
++                    slots,
++                    self.kv_cache,
++                    k_gscale,
++                    v_gscale,
++                )
+         assert query is not None and output_gate is not None
+         impl.forward_qsa(
+             self,
+@@ -615,6 +802,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             token_to_req=side_metadata.token_to_req,
+             use_prefill_config=main_metadata.max_query_len > self._max_decode_query_len,
+             output_gate=output_gate,
++            num_decodes=side_metadata.num_decodes,
++            num_decode_tokens=side_metadata.num_decode_tokens,
++            num_prefills=side_metadata.num_prefills,
+         )
+ 
+     def forward(
+diff --git a/vllm/platforms/interface.py b/vllm/platforms/interface.py
+index 3df44a9..71034ce 100644
+--- a/vllm/platforms/interface.py
++++ b/vllm/platforms/interface.py
+@@ -1032,9 +1032,32 @@ class Platform:
+                 dtype=kv_cache_dtype,
+                 kv_quant_mode=kv_quant_mode,
+             )
+-            attn_page_size_1_token = backend_cls.customize_spec(
+-                attn_spec
+-            ).page_size_bytes
++            aligned_spec = backend_cls.customize_spec(attn_spec)
++            if (
++                aligned_spec.state_content_bytes is None
++                and kv_quant_mode.is_nvfp4
++                and os.environ.get("VLLM_QSA_NVFP4_SW", "0") == "1"
++            ):
++                # backend_classes[0] can be a state-cache backend that does not
++                # customize the packed NVFP4 geometry; size the block against
++                # the real page: K and V in separate head slots of
++                # head // 2 + head // 16 bytes per token (E2M1 + E4M3 scales).
++                from dataclasses import replace
++
++                from vllm.utils.torch_utils import (
++                    get_dtype_size,
++                    nvfp4_kv_cache_full_dim,
++                )
++
++                aligned_spec = replace(
++                    aligned_spec,
++                    num_head_slots=2 * aligned_spec.num_kv_heads,
++                    state_content_bytes=(
++                        nvfp4_kv_cache_full_dim(aligned_spec.head_size)
++                        * get_dtype_size(aligned_spec.dtype)
++                    ),
++                )
++            attn_page_size_1_token = aligned_spec.page_size_bytes
+ 
+         # Compute mamba page size
+         model_cls, _ = ModelRegistry.resolve_model_cls(

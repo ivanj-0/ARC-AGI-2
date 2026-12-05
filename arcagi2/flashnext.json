@@ -1,0 +1,66 @@
+{
+  "attempts_per_task": 1,
+  "endpoints": [
+    "http://127.0.0.1:18780/v1"
+  ],
+  "limits": {
+    "attempt_seconds": null,
+    "command_seconds": 30,
+    "context_tokens": 262144,
+    "context_margin_tokens": 2048,
+    "input_tokens_per_task": 1099511627776,
+    "max_input_tokens": 260095,
+    "memory_mib": 1024,
+    "model_calls": 256,
+    "output_tokens_per_attempt": 196608,
+    "output_tokens_per_task": 196608,
+    "response_tokens": 49152,
+    "task_seconds": null,
+    "tool_calls": 256,
+    "first_progress_seconds": 600,
+    "idle_progress_seconds": 300,
+    "request_seconds": 10800
+  },
+  "model": {
+    "api_key_env": null,
+    "name": "flash-next-k5",
+    "options": {
+      "extra_body": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "preserve_thinking": true,
+          "reasoning_effort": "xhigh"
+        }
+      },
+      "temperature": 1.0,
+      "top_p": 0.95
+    }
+  },
+  "seed": 2026092601,
+  "workers": 48,
+  "count_prompt_on_server": true,
+  "duplicate_single_prediction": true,
+  "pacer_steps": [
+    196608,
+    131072,
+    98304,
+    81920,
+    65536,
+    57344,
+    49152,
+    40960,
+    32768
+  ],
+  "pacer_use": 0.365,
+  "pacer_margin_seconds": 1200,
+  "tail_retries": true,
+  "tail_retry_min_seconds": 2400,
+  "continue_after": 131072,
+  "retry_solved_after": 98304,
+  "retry_all": true,
+  "run_output_tokens": 0,
+  "memory_guard": true,
+  "memory_start_frac": 0.75,
+  "memory_resume_frac": 0.8,
+  "memory_pause_frac": 0.88
+}

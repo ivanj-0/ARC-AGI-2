@@ -1,0 +1,69 @@
+Binary files a3/vllm/model_executor/layers/__pycache__/fn_host_embed.cpython-313.pyc and b3/vllm/model_executor/layers/__pycache__/fn_host_embed.cpython-313.pyc differ
+diff -ruN a3/vllm/model_executor/layers/fn_host_embed.py b3/vllm/model_executor/layers/fn_host_embed.py
+--- a/vllm/model_executor/layers/fn_host_embed.py	1970-01-01 05:30:00
++++ b/vllm/model_executor/layers/fn_host_embed.py	2026-10-28 01:03:58
+@@ -0,0 +1,45 @@
++# SPDX-License-Identifier: Apache-2.0
++# fn A3: keep the input embedding table (embed_tokens) in pinned host memory instead of GPU memory. Opt-in with
++# VLLM_FN_HOST_EMBED=1 (inert otherwise).
++#
++# The weight is loaded on the GPU as usual; after loading, its rows are copied to a pinned host tensor and the parameter
++# is replaced by a CUDA view of that host memory (UVA), so every existing lookup path (the fused vocab-parallel
++# embedding kernel for TP > 1, F.embedding for TP = 1, CUDA graphs) reads the same pointer, now over PCIe, and the GPU
++# copy is freed before the KV cache is sized. Decode reads a few rows per step; a 1,024-token prefill chunk reads ~5 MB.
++
++import os
++
++import torch
++
++from vllm.logger import init_logger
++from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
++from vllm.model_executor.utils import replace_parameter
++from vllm.utils.platform_utils import is_uva_available
++from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
++
++logger = init_logger(__name__)
++
++FN_HOST_EMBED = os.environ.get("VLLM_FN_HOST_EMBED", "0") == "1"
++
++
++def maybe_host_embed(embed_tokens) -> None:
++    if FN_HOST_EMBED and type(embed_tokens.quant_method) is UnquantizedEmbeddingMethod:
++        if not is_uva_available():
++            raise RuntimeError("VLLM_FN_HOST_EMBED=1 needs UVA (pinned host memory mapped into the GPU)")
++        embed_tokens.quant_method = FnHostEmbeddingMethod()
++
++
++class FnHostEmbeddingMethod(UnquantizedEmbeddingMethod):
++    """UnquantizedEmbeddingMethod whose weight lives in pinned host memory after loading."""
++
++    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        super().process_weights_after_loading(layer)
++        w = layer.weight.data
++        host = torch.empty(w.shape, dtype=w.dtype, device="cpu", pin_memory=True)
++        host.copy_(w)
++        layer.fn_host_weight = host                       # owns the pinned memory for the layer's lifetime
++        view = get_accelerator_view_from_cpu_tensor(host)
++        assert view.data_ptr() != w.data_ptr()
++        replace_parameter(layer, "weight", view)
++        logger.info("fn A3: embed_tokens %s moved to pinned host memory (%.3f GiB freed on this GPU)",
++                    tuple(w.shape), w.numel() * w.element_size() / 2**30)
+diff -ruN a3/vllm/models/qwen4_exp/nvidia/model.py b3/vllm/models/qwen4_exp/nvidia/model.py
+--- a/vllm/models/qwen4_exp/nvidia/model.py	2026-10-28 01:03:48
++++ b/vllm/models/qwen4_exp/nvidia/model.py	2026-10-28 01:04:13
+@@ -30,6 +30,7 @@
+     MambaStateShapeCalculator,
+ )
+ from vllm.model_executor.layers.quantization import QuantizationConfig
++from vllm.model_executor.layers.fn_host_embed import maybe_host_embed
+ from vllm.model_executor.layers.quantization.fn_gdn_w8 import maybe_lm_head_w8
+ from vllm.model_executor.layers.vocab_parallel_embedding import (
+     ParallelLMHead,
+@@ -455,6 +456,7 @@
+             self.embed_tokens = VocabParallelEmbedding(
+                 self.vocab_size, config.hidden_size
+             )
++            maybe_host_embed(self.embed_tokens)
+         else:
+             self.embed_tokens = PPMissingLayer()
+ 

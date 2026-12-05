@@ -1,0 +1,118 @@
+--- a/vllm/v1/kv_cache_interface.py	2026-10-27 22:45:30
++++ b/vllm/v1/kv_cache_interface.py	2026-10-27 22:48:41
+@@ -5,6 +5,7 @@
+ 
+ import copy
+ import math
++import os
+ from collections import Counter
+ from collections.abc import Collection, Sequence
+ from dataclasses import dataclass, field, fields, replace
+@@ -1031,6 +1032,10 @@
+         )
+ 
+ 
++# fn C2 (opt-in): pack small align-mode Mamba states (PLE) into GDN groups.
++FN_C2_PLE = os.environ.get("VLLM_FN_C2_PLE", "0") == "1"
++
++
+ @dataclass(frozen=True)
+ class MambaSpec(KVCacheSpec):
+     shapes: tuple[tuple[int, ...], ...]
+@@ -1096,6 +1101,20 @@
+     def is_uniform_with_collection(
+         self, kv_cache_specs: dict[str, KVCacheSpec]
+     ) -> bool:
++        if FN_C2_PLE and self.mamba_cache_mode == "align":
++            # fn C2: align-mode states checkpointed at the same boundaries (GDN and
++            # the small PLE conv state) may share a group, so PLE rides in a GDN
++            # block's slack instead of taking whole pool blocks of its own. Page
++            # sizes and TP replication may differ: blocks are packed per layer.
++            return all(
++                isinstance(spec, MambaSpec)
++                and spec.mamba_cache_mode == "align"
++                and spec.num_speculative_blocks == self.num_speculative_blocks
++                and spec.num_prefill_checkpoint_blocks
++                == self.num_prefill_checkpoint_blocks
++                and spec.prefill_checkpoint_alignment == self.prefill_checkpoint_alignment
++                for spec in kv_cache_specs.values()
++            )
+         return all(
+             isinstance(spec, MambaSpec)
+             and spec.num_speculative_blocks == self.num_speculative_blocks
+--- a/vllm/v1/core/kv_cache_utils.py	2026-10-27 22:45:31
++++ b/vllm/v1/core/kv_cache_utils.py	2026-10-27 22:48:28
+@@ -1973,6 +1973,20 @@
+             groups.append(KVCacheGroupSpec(list(spec.kv_cache_specs), spec))
+             continue
+ 
++        if (
++            is_state_bucket(spec)
++            and not balanced
++            and len(page_size_layers) > 1
++            and isinstance(spec.first_spec, MambaSpec)
++        ):
++            # fn C2: a mixed-size state bucket (GDN + PLE). Split the dominant
++            # page size exactly as a single-size bucket would, then append the
++            # smaller states to the groups with the most room left.
++            groups.extend(
++                _split_mixed_state_bucket(spec, page_size_layers, anchor_bytes)
++            )
++            continue
++
+         pattern_repeats = list(zip(*page_size_layers.values()))
+         for i in range(num_groups):
+             group_layer_names = [
+@@ -1993,6 +2007,52 @@
+     )
+     _warn_if_unannotated_eagle_mamba(vllm_config, groups)
+     return groups
++
++
++def _split_mixed_state_bucket(
++    spec: UniformTypeKVCacheSpecs,
++    page_size_layers: dict[int, list[str]],
++    anchor_bytes: int,
++) -> list[KVCacheGroupSpec]:
++    """fn C2: split a Mamba bucket with mixed page sizes (e.g. 36 GDN states and
++    one PLE conv state) into groups that fit one block each.
++
++    The dominant page size is split like a single-size bucket (``names[i::n]``,
++    so the GDN groups are the ones vLLM builds without C2). Each smaller state is
++    then appended to the group with the most free bytes; if a state does not fit
++    any group, the smaller states fall back to a group of their own (the layout
++    without C2).
++    """
++    major_page = max(page_size_layers, key=lambda p: (len(page_size_layers[p]), p))
++    major = page_size_layers[major_page]
++    per_block = max(anchor_bytes // major_page, 1) if anchor_bytes else len(major)
++    n = cdiv(len(major), per_block)
++    names = [major[i::n] for i in range(n)]
++    used = [len(g) * major_page for g in names]
++    leftovers: list[str] = []
++    for page in sorted((p for p in page_size_layers if p != major_page), reverse=True):
++        for name in page_size_layers[page]:
++            i = min(range(n), key=lambda j: used[j])
++            if anchor_bytes and used[i] + page > anchor_bytes:
++                leftovers.append(name)
++                continue
++            names[i].append(name)
++            used[i] += page
++    out = []
++    for group_names in names + ([leftovers] if leftovers else []):
++        group_spec = UniformTypeKVCacheSpecs.from_specs(
++            {name: spec.kv_cache_specs[name] for name in group_names}
++        )
++        assert group_spec is not None
++        out.append(KVCacheGroupSpec(group_names, group_spec))
++    logger.info(
++        "fn C2: packed %d small Mamba state layer(s) into %d state group(s) "
++        "(%d left in their own group)",
++        sum(len(v) for p, v in page_size_layers.items() if p != major_page) - len(leftovers),
++        n,
++        len(leftovers),
++    )
++    return out
+ 
+ 
+ def _uses_trailing_mtp_layers(vllm_config: VllmConfig) -> bool:

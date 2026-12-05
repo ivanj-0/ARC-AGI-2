@@ -1,0 +1,61 @@
+diff -ruN a/vllm/model_executor/model_loader/default_loader.py b/vllm/model_executor/model_loader/default_loader.py
+--- a/vllm/model_executor/model_loader/default_loader.py	2026-10-30 00:31:43
++++ b/vllm/model_executor/model_loader/default_loader.py	2026-10-30 00:31:43
+@@ -48,6 +48,37 @@
+ 
+ logger = init_logger(__name__)
+ 
++
++def _fn_keep_map_filter(weights_iterator, keep_path):
++    """FN patch 0017: prune routed experts while loading (no pruned copy on disk). KEEP_MAP = {"<layer>": [kept
++    original expert ids]}: experts not kept are skipped, kept ones are renumbered by rank in the sorted list, and each
++    layer's router rows are sliced to the same order. Same result as prune_ckpt.py; config num_experts must match."""
++    import json
++    import re
++
++    keep = {int(k): sorted(int(x) for x in v) for k, v in json.load(open(keep_path)).items()}
++    remap = {l: {old: new for new, old in enumerate(v)} for l, v in keep.items()}
++    expert = re.compile(r"^(.*\.layers\.(\d+)\.mlp\.experts\.)(\d+)(\..*)$")
++    gate = re.compile(r"^.*\.layers\.(\d+)\.mlp\.gate\.weight$")
++    n_kept = n_dropped = n_gates = 0
++    for name, tensor in weights_iterator:
++        m = expert.match(name)
++        if m and int(m.group(2)) in remap:
++            new = remap[int(m.group(2))].get(int(m.group(3)))
++            if new is None:
++                n_dropped += 1
++                continue
++            n_kept += 1
++            yield f"{m.group(1)}{new}{m.group(4)}", tensor
++            continue
++        g = gate.match(name)
++        if g and int(g.group(1)) in keep:
++            n_gates += 1
++            yield name, tensor[torch.tensor(keep[int(g.group(1))], device=tensor.device)].contiguous()
++            continue
++        yield name, tensor
++    logger.info("FN keep-map load: kept %d expert tensors, dropped %d, sliced %d routers", n_kept, n_dropped, n_gates)
++
+ # fbgemm_fp8 builds input_scale_ub from its config; checkpoints do not carry it.
+ _CONFIG_BUILT_PARAMS = ("input_scale_ub",)
+ 
+@@ -361,6 +392,8 @@
+ 
+         if self.counter_before_loading_weights == 0.0:
+             self.counter_before_loading_weights = time.perf_counter()
++        if os.environ.get("VLLM_FN_KEEP_MAP"):
++            weights_iterator = _fn_keep_map_filter(weights_iterator, os.environ["VLLM_FN_KEEP_MAP"])
+         # Apply the prefix.
+         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
+ 
+@@ -472,6 +505,10 @@
+             ep_rank,
+             placement=parallel_config.expert_placement_strategy,
+         )
++        if os.environ.get("VLLM_FN_KEEP_MAP"):
++            # FN 0017: checkpoint expert ids are renumbered after reading, so the read-time id filter must be off
++            # (non-local experts are still skipped by the MoE weight loader's expert map).
++            self.local_expert_ids = None
+         if self.local_expert_ids is not None:
+             logger.info_once(
+                 "EP weight filter: ep_size=%d, ep_rank=%d, loading %d/%d experts",
